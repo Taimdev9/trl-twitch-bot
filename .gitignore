@@ -1,0 +1,39 @@
+# --- Python -----------------------------------------------------------------
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+dist/
+*.egg-info/
+.eggs/
+
+# --- Virtual environments ---------------------------------------------------
+venv/
+.venv/
+env/
+
+# --- Environment / secrets --------------------------------------------------
+.env
+.env.local
+.env.*.local
+*.pem
+*.key
+
+# --- IDE / tooling ----------------------------------------------------------
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# --- Testing / linting caches ----------------------------------------------
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# --- OS ---------------------------------------------------------------------
+.DS_Store
+Thumbs.db
