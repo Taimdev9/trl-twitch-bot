@@ -50,6 +50,9 @@ class PeriodicValidator:
     - Network errors and HTTP 5xx -> up to ``max_attempts`` retries.
     - HTTP 429 -> honour ``Retry-After`` when present, then retry.
     - Never performs a manual token refresh.
+    - ``validate_once`` is serialised via an ``asyncio.Lock`` so concurrent
+      triggers (startup task + hourly task + tests) do not interleave
+      state transitions.
     """
 
     def __init__(
@@ -73,6 +76,7 @@ class PeriodicValidator:
         self._retry_backoff_seconds = retry_backoff_seconds
         self._max_retry_after_seconds = max_retry_after_seconds
         self._sleep = sleep or asyncio.sleep
+        self._lock = asyncio.Lock()
         self.status = STATUS_NOT_CONFIGURED
 
     def _set_status(self, status: str) -> str:
@@ -85,88 +89,89 @@ class PeriodicValidator:
         return status
 
     async def validate_once(self) -> str:
-        token = await self._token_store.load_primary()
-        if token is None:
-            return self._set_status(STATUS_NOT_CONFIGURED)
+        async with self._lock:
+            token = await self._token_store.load_primary()
+            if token is None:
+                return self._set_status(STATUS_NOT_CONFIGURED)
 
-        attempt = 0
-        while True:
-            attempt += 1
-            try:
-                response = await self._http_client.get(
-                    VALIDATE_URL,
-                    headers={"Authorization": f"OAuth {token.access_token}"},
-                )
-            except httpx.TransportError:
-                logger.warning(
-                    "OAuth validation network error",
-                    extra={"event": "oauth_validate_network_error", "attempt": attempt},
-                )
-                if attempt >= self._max_attempts:
-                    return self._set_status(STATUS_UNKNOWN)
-                await self._sleep(self._retry_backoff_seconds)
-                continue
-
-            if response.status_code == 200:
+            attempt = 0
+            while True:
+                attempt += 1
                 try:
-                    data = response.json()
-                except ValueError:
-                    return self._set_status(STATUS_UNKNOWN)
-                if (
-                    data.get("client_id") != self._client_id
-                    or data.get("user_id") != self._expected_broadcaster_id
-                ):
-                    logger.error(
-                        "OAuth validation identity mismatch",
-                        extra={"event": "oauth_validate_identity_mismatch"},
+                    response = await self._http_client.get(
+                        VALIDATE_URL,
+                        headers={"Authorization": f"OAuth {token.access_token}"},
                     )
+                except httpx.TransportError:
+                    logger.warning(
+                        "OAuth validation network error",
+                        extra={"event": "oauth_validate_network_error", "attempt": attempt},
+                    )
+                    if attempt >= self._max_attempts:
+                        return self._set_status(STATUS_UNKNOWN)
+                    await self._sleep(self._retry_backoff_seconds)
+                    continue
+
+                if response.status_code == 200:
+                    try:
+                        data = response.json()
+                    except ValueError:
+                        return self._set_status(STATUS_UNKNOWN)
+                    if (
+                        data.get("client_id") != self._client_id
+                        or data.get("user_id") != self._expected_broadcaster_id
+                    ):
+                        logger.error(
+                            "OAuth validation identity mismatch",
+                            extra={"event": "oauth_validate_identity_mismatch"},
+                        )
+                        return self._set_status(STATUS_REAUTH_REQUIRED)
+                    expires_in = data.get("expires_in")
+                    if isinstance(expires_in, int):
+                        await self._token_store.update_expiry(token.user_id, expires_in)
+                    return self._set_status(STATUS_VALID)
+
+                if response.status_code == 401:
                     return self._set_status(STATUS_REAUTH_REQUIRED)
-                expires_in = data.get("expires_in")
-                if isinstance(expires_in, int):
-                    await self._token_store.update_expiry(token.user_id, expires_in)
-                return self._set_status(STATUS_VALID)
 
-            if response.status_code == 401:
-                return self._set_status(STATUS_REAUTH_REQUIRED)
+                if response.status_code == 429:
+                    retry_after = _parse_retry_after(response.headers.get("retry-after"))
+                    logger.warning(
+                        "OAuth validation rate limited",
+                        extra={"event": "oauth_validate_rate_limited", "attempt": attempt},
+                    )
+                    if attempt >= self._max_attempts:
+                        return self._set_status(STATUS_UNKNOWN)
+                    delay = (
+                        retry_after
+                        if retry_after is not None
+                        else self._retry_backoff_seconds
+                    )
+                    await self._sleep(min(delay, self._max_retry_after_seconds))
+                    continue
 
-            if response.status_code == 429:
-                retry_after = _parse_retry_after(response.headers.get("retry-after"))
-                logger.warning(
-                    "OAuth validation rate limited",
-                    extra={"event": "oauth_validate_rate_limited", "attempt": attempt},
-                )
-                if attempt >= self._max_attempts:
-                    return self._set_status(STATUS_UNKNOWN)
-                delay = (
-                    retry_after
-                    if retry_after is not None
-                    else self._retry_backoff_seconds
-                )
-                await self._sleep(min(delay, self._max_retry_after_seconds))
-                continue
+                if 500 <= response.status_code < 600:
+                    logger.warning(
+                        "OAuth validation server error",
+                        extra={
+                            "event": "oauth_validate_server_error",
+                            "attempt": attempt,
+                            "status": response.status_code,
+                        },
+                    )
+                    if attempt >= self._max_attempts:
+                        return self._set_status(STATUS_UNKNOWN)
+                    await self._sleep(self._retry_backoff_seconds)
+                    continue
 
-            if 500 <= response.status_code < 600:
-                logger.warning(
-                    "OAuth validation server error",
+                logger.error(
+                    "OAuth validation returned an unexpected status",
                     extra={
-                        "event": "oauth_validate_server_error",
-                        "attempt": attempt,
+                        "event": "oauth_validate_unexpected_status",
                         "status": response.status_code,
                     },
                 )
-                if attempt >= self._max_attempts:
-                    return self._set_status(STATUS_UNKNOWN)
-                await self._sleep(self._retry_backoff_seconds)
-                continue
-
-            logger.error(
-                "OAuth validation returned an unexpected status",
-                extra={
-                    "event": "oauth_validate_unexpected_status",
-                    "status": response.status_code,
-                },
-            )
-            return self._set_status(STATUS_REAUTH_REQUIRED)
+                return self._set_status(STATUS_REAUTH_REQUIRED)
 
     async def run(self, stop_event: asyncio.Event) -> None:
         await self.validate_once()
