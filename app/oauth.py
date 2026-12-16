@@ -1,364 +1,663 @@
-"""Twitch OAuth Authorization Code flow for an Installed Chatbot.
+"""Tests for Phase 2 — OAuth Integration.
 
-Phase 2 scope:
-- /oauth/authorize (owner-protected) and /oauth/callback.
-- Token exchange and validation directly via HTTPX.
-- No TwitchIO calls: no login(), no start(), no add_token().
+All Twitch API calls are mocked with httpx.MockTransport.
+No real credentials and no real network access are used.
 """
 
 from __future__ import annotations
 
-import base64
+import asyncio
+import hashlib
+import inspect
+import json
 import logging
-import secrets
-import time
-from urllib.parse import urlencode
+import os
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs, urlparse
 
 import httpx
-from fastapi import APIRouter, Request
-from fastapi.responses import HTMLResponse, RedirectResponse
+import pytest
+from cryptography.fernet import Fernet
+from sqlalchemy import select, update
 
-from app.config import Settings
-from app.token_store import TokenStoreError
-
-logger = logging.getLogger(__name__)
-
-router = APIRouter()
-
-AUTHORIZE_URL = "https://id.twitch.tv/oauth2/authorize"
-TOKEN_URL = "https://id.twitch.tv/oauth2/token"
-VALIDATE_URL = "https://id.twitch.tv/oauth2/validate"
-
-OAUTH_SCOPES = (
-    "user:read:chat",
-    "user:write:chat",
-    "moderator:manage:chat_messages",
-    "moderator:manage:banned_users",
+from app.config import get_settings
+from app.db import (
+    OAuthState,
+    OAuthToken,
+    create_all,
+    dispose_engine,
+    get_session_factory,
+    init_engine,
 )
-
-_NO_STORE = "no-store, no-cache, must-revalidate"
-
-
-class RateLimiter:
-    def __init__(
-        self,
-        max_failures: int = 5,
-        window_seconds: float = 300.0,
-        lockout_seconds: float = 900.0,
-    ) -> None:
-        self._max_failures = max_failures
-        self._window_seconds = window_seconds
-        self._lockout_seconds = lockout_seconds
-        self._failures: dict[str, list[float]] = {}
-        self._lockouts: dict[str, float] = {}
-
-    def is_locked(self, key: str) -> float | None:
-        until = self._lockouts.get(key)
-        if until is None:
-            return None
-        remaining = until - time.monotonic()
-        if remaining <= 0:
-            self._lockouts.pop(key, None)
-            return None
-        return remaining
-
-    def record_failure(self, key: str) -> None:
-        now = time.monotonic()
-        attempts = [t for t in self._failures.get(key, []) if now - t < self._window_seconds]
-        attempts.append(now)
-        self._failures[key] = attempts
-        if len(attempts) >= self._max_failures:
-            self._lockouts[key] = now + self._lockout_seconds
-            self._failures[key] = []
-
-    def record_success(self, key: str) -> None:
-        self._failures.pop(key, None)
-        self._lockouts.pop(key, None)
+from app.main import create_app
+from app.oauth import OAUTH_SCOPES
+from app.periodic_validator import (
+    PeriodicValidator,
+    STATUS_NOT_CONFIGURED,
+    STATUS_REAUTH_REQUIRED,
+    STATUS_UNKNOWN,
+    STATUS_VALID,
+)
+from app.token_store import TokenStore, TokenStoreError
 
 
-def _html(body: str, status_code: int = 200) -> HTMLResponse:
-    response = HTMLResponse(content=body, status_code=status_code)
-    response.headers["Cache-Control"] = _NO_STORE
-    response.headers["Pragma"] = "no-cache"
-    return response
+@pytest.fixture(autouse=True)
+def _clear_settings_cache():
+    get_settings.cache_clear()
+    yield
+    get_settings.cache_clear()
 
 
-def _error_page(message: str, status_code: int = 400) -> HTMLResponse:
-    body = (
-        "<!doctype html><html><head><meta charset='utf-8'>"
-        "<title>TRL Twitch Bot</title></head><body>"
-        f"<h1>Authorization error</h1><p>{message}</p>"
-        "</body></html>"
+@pytest.fixture
+def oauth_env(tmp_path, monkeypatch):
+    key = Fernet.generate_key().decode()
+    db_path = (tmp_path / "test.db").as_posix()
+    monkeypatch.setenv("ENVIRONMENT", "development")
+    monkeypatch.setenv("DATABASE_URL", f"sqlite+aiosqlite:///{db_path}")
+    monkeypatch.setenv("TWITCH_CLIENT_ID", "test-client-id")
+    monkeypatch.setenv("TWITCH_CLIENT_SECRET", "test-client-secret")
+    monkeypatch.setenv("TWITCH_BOT_ID", "123456")
+    monkeypatch.setenv("TWITCH_OWNER_ID", "123456")
+    monkeypatch.setenv("EXPECTED_BROADCASTER_ID", "123456")
+    monkeypatch.setenv("TWITCH_REDIRECT_URI", "http://test/oauth/callback")
+    monkeypatch.setenv("TOKEN_ENCRYPTION_KEY", key)
+    monkeypatch.setenv("OWNER_AUTH_USERNAME", "owner")
+    monkeypatch.setenv("OWNER_AUTH_PASSWORD", "test-password")
+    monkeypatch.setenv("TWITCH_ENABLED", "false")
+    get_settings.cache_clear()
+    yield key
+    get_settings.cache_clear()
+
+
+class FakeTwitch:
+    def __init__(self) -> None:
+        self.token_status = 200
+        self.token_json: dict[str, Any] = {
+            "access_token": "fake-access",
+            "refresh_token": "fake-refresh",
+            "expires_in": 3600,
+            "scope": list(OAUTH_SCOPES),
+            "token_type": "bearer",
+        }
+        self.validate_status = 200
+        self.validate_json: dict[str, Any] = {
+            "client_id": "test-client-id",
+            "login": "trlteam",
+            "scopes": list(OAUTH_SCOPES),
+            "user_id": "123456",
+            "expires_in": 3600,
+        }
+        self.calls: list[httpx.Request] = []
+        self.handler_override = None
+
+    def handler(self, request: httpx.Request) -> httpx.Response:
+        self.calls.append(request)
+        if self.handler_override is not None:
+            result = self.handler_override(request)
+            if result is not None:
+                return result
+        if request.url.path.endswith("/oauth2/token"):
+            return httpx.Response(self.token_status, json=self.token_json)
+        if request.url.path.endswith("/oauth2/validate"):
+            return httpx.Response(self.validate_status, json=self.validate_json)
+        return httpx.Response(404, json={"error": "not_found"})
+
+
+def make_app(fake: FakeTwitch):
+    app = create_app()
+    app.state.http_client_factory = lambda: httpx.AsyncClient(
+        transport=httpx.MockTransport(fake.handler)
     )
-    return _html(body, status_code)
+    return app
 
 
-def _success_page() -> HTMLResponse:
-    body = (
-        "<!doctype html><html><head><meta charset='utf-8'>"
-        "<title>TRL Twitch Bot</title></head><body>"
-        "<h1>Authorization complete</h1>"
-        "<p>You can close this window.</p>"
-        "</body></html>"
-    )
-    return _html(body, 200)
+@asynccontextmanager
+async def running_app(app):
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            yield client
 
 
-def _parse_basic_auth(header: str | None) -> tuple[str, str] | None:
-    if not header or not header.lower().startswith("basic "):
-        return None
+@asynccontextmanager
+async def validator_env(key: str, fake: FakeTwitch):
+    init_engine(os.environ["DATABASE_URL"])
+    await create_all()
+    store = TokenStore(get_session_factory(), key)
+    client = httpx.AsyncClient(transport=httpx.MockTransport(fake.handler))
     try:
-        decoded = base64.b64decode(header[6:].strip()).decode("utf-8")
-    except Exception:  # noqa: BLE001
+        yield store, client
+    finally:
+        await client.aclose()
+        await dispose_engine()
+
+
+# ---------------------------------------------------------------------------
+# OAuth authorize / callback
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_authorize_requires_owner_auth(oauth_env):
+    fake = FakeTwitch()
+    app = make_app(fake)
+    async with running_app(app) as client:
+        response = await client.get("/oauth/authorize")
+    assert response.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_authorize_rate_limited(oauth_env):
+    fake = FakeTwitch()
+    app = make_app(fake)
+    async with running_app(app) as client:
+        for _ in range(5):
+            response = await client.get("/oauth/authorize", auth=("owner", "wrong"))
+            assert response.status_code == 401
+        response = await client.get("/oauth/authorize", auth=("owner", "wrong"))
+    assert response.status_code == 429
+    assert "retry-after" in {k.lower() for k in response.headers.keys()}
+
+
+@pytest.mark.asyncio
+async def test_authorize_rejects_http_in_production(oauth_env, monkeypatch):
+    monkeypatch.setenv("ENVIRONMENT", "production")
+    get_settings.cache_clear()
+    fake = FakeTwitch()
+    app = make_app(fake)
+    async with running_app(app) as client:
+        response = await client.get("/oauth/authorize", auth=("owner", "test-password"))
+    assert response.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_https_check_does_not_trust_x_forwarded_proto(oauth_env, monkeypatch):
+    monkeypatch.setenv("ENVIRONMENT", "production")
+    get_settings.cache_clear()
+    fake = FakeTwitch()
+    app = make_app(fake)
+    async with running_app(app) as client:
+        response = await client.get(
+            "/oauth/authorize",
+            auth=("owner", "test-password"),
+            headers={"X-Forwarded-Proto": "https"},
+        )
+    assert response.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_authorize_sets_no_store_headers(oauth_env):
+    fake = FakeTwitch()
+    app = make_app(fake)
+    async with running_app(app) as client:
+        response = await client.get("/oauth/authorize", auth=("owner", "test-password"))
+    assert response.status_code == 302
+    assert "no-store" in response.headers.get("cache-control", "")
+
+
+@pytest.mark.asyncio
+async def test_authorize_redirects_with_state_and_cookie(oauth_env):
+    fake = FakeTwitch()
+    app = make_app(fake)
+    async with running_app(app) as client:
+        response = await client.get("/oauth/authorize", auth=("owner", "test-password"))
+    assert response.status_code == 302
+    location = response.headers["location"]
+    assert location.startswith("https://id.twitch.tv/oauth2/authorize")
+    params = parse_qs(urlparse(location).query)
+    assert params["client_id"] == ["test-client-id"]
+    assert params["response_type"] == ["code"]
+    assert set(params["scope"][0].split()) == set(OAUTH_SCOPES)
+    assert "state" in params
+    assert response.cookies.get("oauth_browser_token")
+
+
+@pytest.mark.asyncio
+async def test_callback_rejects_missing_cookie(oauth_env):
+    fake = FakeTwitch()
+    app = make_app(fake)
+    async with running_app(app) as client:
+        response = await client.get("/oauth/callback", params={"code": "abc", "state": "xyz"})
+    assert response.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_callback_rejects_wrong_browser_cookie(oauth_env):
+    fake = FakeTwitch()
+    app = make_app(fake)
+    async with running_app(app) as client:
+        auth_resp = await client.get("/oauth/authorize", auth=("owner", "test-password"))
+        state = parse_qs(urlparse(auth_resp.headers["location"]).query)["state"][0]
+        client.cookies.clear()
+        response = await client.get(
+            "/oauth/callback",
+            params={"code": "abc", "state": state},
+            cookies={"oauth_browser_token": "wrong"},
+        )
+    assert response.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_callback_rejects_expired_state(oauth_env):
+    fake = FakeTwitch()
+    app = make_app(fake)
+    async with running_app(app) as client:
+        auth_resp = await client.get("/oauth/authorize", auth=("owner", "test-password"))
+        state = parse_qs(urlparse(auth_resp.headers["location"]).query)["state"][0]
+        state_hash = hashlib.sha256(state.encode()).hexdigest()
+        factory = app.state.session_factory
+        async with factory() as session:
+            await session.execute(
+                update(OAuthState)
+                .where(OAuthState.state_hash == state_hash)
+                .values(expires_at=datetime.now(timezone.utc) - timedelta(seconds=1))
+            )
+            await session.commit()
+        response = await client.get(
+            "/oauth/callback", params={"code": "abc", "state": state}
+        )
+    assert response.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_callback_rejects_reused_state(oauth_env):
+    fake = FakeTwitch()
+    app = make_app(fake)
+    async with running_app(app) as client:
+        auth_resp = await client.get("/oauth/authorize", auth=("owner", "test-password"))
+        state = parse_qs(urlparse(auth_resp.headers["location"]).query)["state"][0]
+        first = await client.get("/oauth/callback", params={"code": "abc", "state": state})
+        assert first.status_code == 200
+        second = await client.get("/oauth/callback", params={"code": "abc", "state": state})
+    assert second.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_callback_rejects_unknown_state(oauth_env):
+    fake = FakeTwitch()
+    app = make_app(fake)
+    async with running_app(app) as client:
+        response = await client.get(
+            "/oauth/callback",
+            params={"code": "abc", "state": "nope"},
+            cookies={"oauth_browser_token": "whatever"},
+        )
+    assert response.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_callback_handles_twitch_error_param(oauth_env):
+    fake = FakeTwitch()
+    app = make_app(fake)
+    async with running_app(app) as client:
+        response = await client.get(
+            "/oauth/callback", params={"error": "access_denied"}
+        )
+    assert response.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_callback_handles_exchange_4xx(oauth_env):
+    fake = FakeTwitch()
+    fake.token_status = 400
+    app = make_app(fake)
+    async with running_app(app) as client:
+        auth_resp = await client.get("/oauth/authorize", auth=("owner", "test-password"))
+        state = parse_qs(urlparse(auth_resp.headers["location"]).query)["state"][0]
+        response = await client.get("/oauth/callback", params={"code": "abc", "state": state})
+    assert response.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_callback_handles_exchange_network_error(oauth_env):
+    fake = FakeTwitch()
+
+    def override(request: httpx.Request):
+        if request.url.path.endswith("/oauth2/token"):
+            raise httpx.ConnectError("boom", request=request)
         return None
-    if ":" not in decoded:
-        return None
-    username, password = decoded.split(":", 1)
-    return username, password
+
+    fake.handler_override = override
+    app = make_app(fake)
+    async with running_app(app) as client:
+        auth_resp = await client.get("/oauth/authorize", auth=("owner", "test-password"))
+        state = parse_qs(urlparse(auth_resp.headers["location"]).query)["state"][0]
+        response = await client.get("/oauth/callback", params={"code": "abc", "state": state})
+    assert response.status_code == 502
 
 
-def _verify_owner(credentials: tuple[str, str], settings: Settings) -> bool:
-    password = settings.owner_auth_password
-    if password is None:
-        return False
-    return secrets.compare_digest(
-        credentials[0], settings.owner_auth_username
-    ) and secrets.compare_digest(credentials[1], password.get_secret_value())
+@pytest.mark.asyncio
+async def test_callback_rejects_wrong_client_id(oauth_env):
+    fake = FakeTwitch()
+    fake.validate_json = {**fake.validate_json, "client_id": "other-client"}
+    app = make_app(fake)
+    async with running_app(app) as client:
+        auth_resp = await client.get("/oauth/authorize", auth=("owner", "test-password"))
+        state = parse_qs(urlparse(auth_resp.headers["location"]).query)["state"][0]
+        response = await client.get("/oauth/callback", params={"code": "abc", "state": state})
+    assert response.status_code == 400
 
 
-def _oauth_ready(request: Request) -> bool:
-    settings: Settings = request.app.state.settings
-    return settings.oauth_configured and getattr(request.app.state, "token_store", None) is not None
+@pytest.mark.asyncio
+async def test_callback_rejects_wrong_user_id(oauth_env):
+    fake = FakeTwitch()
+    fake.validate_json = {**fake.validate_json, "user_id": "999999"}
+    app = make_app(fake)
+    async with running_app(app) as client:
+        auth_resp = await client.get("/oauth/authorize", auth=("owner", "test-password"))
+        state = parse_qs(urlparse(auth_resp.headers["location"]).query)["state"][0]
+        response = await client.get("/oauth/callback", params={"code": "abc", "state": state})
+    assert response.status_code == 400
 
 
-def _require_https(request: Request) -> HTMLResponse | None:
-    settings: Settings = request.app.state.settings
-    if settings.is_production and request.url.scheme != "https":
-        return _error_page("HTTPS is required.", 403)
-    return None
-
-
-@router.get("/oauth/authorize")
-async def authorize(request: Request, force: bool = False) -> HTMLResponse | RedirectResponse:
-    settings: Settings = request.app.state.settings
-    if not _oauth_ready(request):
-        return _error_page("OAuth is not configured.", 503)
-    insecure = _require_https(request)
-    if insecure is not None:
-        return insecure
-
-    client_ip = request.client.host if request.client else "unknown"
-    limiter: RateLimiter = request.app.state.rate_limiter
-    remaining = limiter.is_locked(client_ip)
-    if remaining is not None:
-        response = _error_page("Too many failed attempts. Try again later.", 429)
-        response.headers["Retry-After"] = str(int(remaining) + 1)
-        return response
-
-    credentials = _parse_basic_auth(request.headers.get("authorization"))
-    if credentials is None or not _verify_owner(credentials, settings):
-        limiter.record_failure(client_ip)
-        response = _error_page("Authentication required.", 401)
-        response.headers["WWW-Authenticate"] = 'Basic realm="TRL Twitch Bot"'
-        return response
-    limiter.record_success(client_ip)
-
-    state_store = request.app.state.oauth_state_store
-    state, browser_token = await state_store.create(settings.oauth_state_ttl_seconds)
-
-    token_store = request.app.state.token_store
-    try:
-        existing = await token_store.load_primary() if token_store is not None else None
-    except TokenStoreError:
-        existing = None
-    force_verify = force or existing is None
-
-    params = {
-        "client_id": settings.twitch_client_id,
-        "redirect_uri": settings.twitch_redirect_uri,
-        "response_type": "code",
-        "scope": " ".join(OAUTH_SCOPES),
-        "state": state,
+@pytest.mark.asyncio
+async def test_callback_rejects_missing_scope(oauth_env):
+    fake = FakeTwitch()
+    fake.validate_json = {
+        **fake.validate_json,
+        "scopes": ["user:read:chat", "user:write:chat"],
     }
-    if force_verify:
-        params["force_verify"] = "true"
-
-    response = RedirectResponse(
-        url=f"{AUTHORIZE_URL}?{urlencode(params)}", status_code=302
-    )
-    response.set_cookie(
-        key=settings.oauth_cookie_name,
-        value=browser_token,
-        max_age=settings.oauth_state_ttl_seconds,
-        path="/oauth",
-        httponly=True,
-        samesite="lax",
-        secure=settings.is_production,
-    )
-    response.headers["Cache-Control"] = _NO_STORE
-    response.headers["Pragma"] = "no-cache"
-    return response
+    app = make_app(fake)
+    async with running_app(app) as client:
+        auth_resp = await client.get("/oauth/authorize", auth=("owner", "test-password"))
+        state = parse_qs(urlparse(auth_resp.headers["location"]).query)["state"][0]
+        response = await client.get("/oauth/callback", params={"code": "abc", "state": state})
+    assert response.status_code == 400
 
 
-@router.get("/oauth/callback")
-async def callback(
-    request: Request,
-    code: str | None = None,
-    state: str | None = None,
-    error: str | None = None,
-) -> HTMLResponse:
-    settings: Settings = request.app.state.settings
-    if not _oauth_ready(request):
-        return _error_page("OAuth is not configured.", 503)
-    insecure = _require_https(request)
-    if insecure is not None:
-        return insecure
+@pytest.mark.asyncio
+async def test_callback_handles_db_save_failure(oauth_env, monkeypatch):
+    async def failing_save(self, *args, **kwargs):
+        raise RuntimeError("db down")
 
-    if error:
-        logger.warning(
-            "OAuth callback returned an error",
-            extra={"event": "oauth_callback_error", "error_code": error},
-        )
-        return _error_page("Authorization was denied or failed.", 400)
+    monkeypatch.setattr(TokenStore, "save", failing_save)
+    fake = FakeTwitch()
+    app = make_app(fake)
+    async with running_app(app) as client:
+        auth_resp = await client.get("/oauth/authorize", auth=("owner", "test-password"))
+        state = parse_qs(urlparse(auth_resp.headers["location"]).query)["state"][0]
+        response = await client.get("/oauth/callback", params={"code": "abc", "state": state})
+    assert response.status_code == 500
 
-    browser_token = request.cookies.get(settings.oauth_cookie_name)
-    if not code or not state or not browser_token:
-        logger.warning(
-            "OAuth callback missing parameters",
-            extra={"event": "oauth_callback_missing_params"},
-        )
-        return _error_page("Invalid OAuth callback.", 400)
 
-    state_store = request.app.state.oauth_state_store
-    if not await state_store.consume(state, browser_token):
-        logger.warning(
-            "OAuth callback state rejected",
-            extra={"event": "oauth_state_rejected"},
-        )
-        return _error_page("Invalid or expired OAuth state.", 400)
+@pytest.mark.asyncio
+async def test_callback_success_saves_encrypted_token(oauth_env):
+    fake = FakeTwitch()
+    app = make_app(fake)
+    async with running_app(app) as client:
+        auth_resp = await client.get("/oauth/authorize", auth=("owner", "test-password"))
+        state = parse_qs(urlparse(auth_resp.headers["location"]).query)["state"][0]
+        response = await client.get("/oauth/callback", params={"code": "abc", "state": state})
+        assert response.status_code == 200
+        factory = app.state.session_factory
+        async with factory() as session:
+            result = await session.execute(select(OAuthToken))
+            rows = result.scalars().all()
+        assert len(rows) == 1
+        assert rows[0].access_token_encrypted != "fake-access"
+        assert "fake-access" not in rows[0].access_token_encrypted
+        store = TokenStore(factory, oauth_env)
+        stored = await store.load_primary()
+        assert stored is not None
+        assert stored.access_token == "fake-access"
+        assert stored.refresh_token == "fake-refresh"
+        health = await client.get("/health")
+        assert health.json()["oauth_status"] == STATUS_VALID
 
-    http_client: httpx.AsyncClient = request.app.state.http_client
+
+# ---------------------------------------------------------------------------
+# TokenStore
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_fernet_round_trip(oauth_env):
+    init_engine(os.environ["DATABASE_URL"])
+    await create_all()
     try:
-        token_response = await http_client.post(
-            TOKEN_URL,
-            data={
-                "client_id": settings.twitch_client_id,
-                "client_secret": (
-                    settings.twitch_client_secret.get_secret_value()
-                    if settings.twitch_client_secret
-                    else ""
-                ),
-                "code": code,
-                "grant_type": "authorization_code",
-                "redirect_uri": settings.twitch_redirect_uri,
-            },
-            headers={"Content-Type": "application/x-www-form-urlencoded"},
-        )
-    except httpx.TransportError:
-        logger.error(
-            "OAuth token exchange network error",
-            extra={"event": "oauth_exchange_network_error"},
-        )
-        return _error_page("Could not reach Twitch. Please try again.", 502)
+        store = TokenStore(get_session_factory(), oauth_env)
+        await store.save("123456", "access-1", "refresh-1", "scope1 scope2", 3600)
+        stored = await store.load("123456")
+        assert stored is not None
+        assert stored.access_token == "access-1"
+        assert stored.refresh_token == "refresh-1"
+    finally:
+        await dispose_engine()
 
-    if token_response.status_code != 200:
-        logger.error(
-            "OAuth token exchange failed",
-            extra={
-                "event": "oauth_exchange_failed",
-                "status": token_response.status_code,
-            },
-        )
-        return _error_page("Twitch rejected the authorization code.", 400)
 
+@pytest.mark.asyncio
+async def test_save_updates_same_user(oauth_env):
+    init_engine(os.environ["DATABASE_URL"])
+    await create_all()
     try:
-        token_data = token_response.json()
-        access_token = token_data["access_token"]
-        refresh_token = token_data["refresh_token"]
-        expires_in = int(token_data.get("expires_in", 0))
-    except Exception:  # noqa: BLE001
-        logger.error(
-            "OAuth token response malformed",
-            extra={"event": "oauth_exchange_malformed"},
-        )
-        return _error_page("Twitch returned an unexpected response.", 502)
+        store = TokenStore(get_session_factory(), oauth_env)
+        await store.save("123456", "access-1", "refresh-1", "s", 3600)
+        await store.save("123456", "access-2", "refresh-2", "s", 3600)
+        stored = await store.load("123456")
+        assert stored is not None
+        assert stored.access_token == "access-2"
+        async with get_session_factory()() as session:
+            result = await session.execute(select(OAuthToken))
+            assert len(result.scalars().all()) == 1
+    finally:
+        await dispose_engine()
 
+
+@pytest.mark.asyncio
+async def test_invalid_fernet_key_raises(oauth_env):
+    with pytest.raises(TokenStoreError):
+        TokenStore(None, "not-a-valid-fernet-key")  # type: ignore[arg-type]
+
+
+@pytest.mark.asyncio
+async def test_no_plaintext_tokens_in_db(oauth_env):
+    init_engine(os.environ["DATABASE_URL"])
+    await create_all()
     try:
-        validate_response = await http_client.get(
-            VALIDATE_URL,
-            headers={"Authorization": f"OAuth {access_token}"},
-        )
-    except httpx.TransportError:
-        logger.error(
-            "OAuth token validation network error",
-            extra={"event": "oauth_callback_validate_network_error"},
-        )
-        return _error_page("Could not verify the token with Twitch.", 502)
+        store = TokenStore(get_session_factory(), oauth_env)
+        await store.save("123456", "plain-access", "plain-refresh", "s", 3600)
+        async with get_session_factory()() as session:
+            result = await session.execute(select(OAuthToken))
+            row = result.scalar_one()
+        assert "plain-access" not in row.access_token_encrypted
+        assert "plain-refresh" not in row.refresh_token_encrypted
+    finally:
+        await dispose_engine()
 
-    if validate_response.status_code != 200:
-        logger.error(
-            "OAuth token validation failed",
-            extra={
-                "event": "oauth_callback_validate_failed",
-                "status": validate_response.status_code,
-            },
-        )
-        return _error_page("Token verification failed.", 400)
 
+@pytest.mark.asyncio
+async def test_utc_round_trip_on_sqlite(oauth_env):
+    init_engine(os.environ["DATABASE_URL"])
+    await create_all()
     try:
-        validate_data = validate_response.json()
-    except ValueError:
-        logger.error(
-            "OAuth validation response malformed",
-            extra={"event": "oauth_callback_validate_malformed"},
-        )
-        return _error_page("Twitch returned an unexpected response.", 502)
+        store = TokenStore(get_session_factory(), oauth_env)
+        await store.save("123456", "access-1", "refresh-1", "s", 3600)
+        stored = await store.load("123456")
+        assert stored is not None
+        assert stored.expires_at.tzinfo is not None
+        assert stored.expires_at.utcoffset() == timedelta(0)
+    finally:
+        await dispose_engine()
 
-    if validate_data.get("client_id") != settings.twitch_client_id:
-        logger.error(
-            "OAuth identity mismatch",
-            extra={"event": "oauth_identity_mismatch", "field": "client_id"},
-        )
-        return _error_page("Token does not belong to this application.", 400)
 
-    if validate_data.get("user_id") != settings.expected_broadcaster_id:
-        logger.error(
-            "OAuth identity mismatch",
-            extra={"event": "oauth_identity_mismatch", "field": "user_id"},
-        )
-        return _error_page("Token does not belong to the expected account.", 400)
+# ---------------------------------------------------------------------------
+# PeriodicValidator
+# ---------------------------------------------------------------------------
 
-    granted_scopes = set(validate_data.get("scopes") or [])
-    missing = [scope for scope in OAUTH_SCOPES if scope not in granted_scopes]
-    if missing:
-        logger.error(
-            "OAuth scopes missing",
-            extra={"event": "oauth_scopes_missing", "missing": missing},
-        )
-        return _error_page("Required permissions were not granted.", 400)
+@pytest.mark.asyncio
+async def test_validate_401_marks_reauth_required(oauth_env):
+    fake = FakeTwitch()
+    fake.validate_status = 401
+    async with validator_env(oauth_env, fake) as (store, client):
+        await store.save("123456", "access-1", "refresh-1", "s", 3600)
+        validator = PeriodicValidator(store, "123456", "test-client-id", client)
+        status = await validator.validate_once()
+    assert status == STATUS_REAUTH_REQUIRED
+    assert len(fake.calls) == 1
 
-    token_store = request.app.state.token_store
-    try:
-        await token_store.save(
-            user_id=validate_data["user_id"],
-            access_token=access_token,
-            refresh_token=refresh_token,
-            scopes=" ".join(sorted(granted_scopes)),
-            expires_in=expires_in,
-        )
-    except Exception:  # noqa: BLE001
-        logger.exception(
-            "Failed to persist OAuth token",
-            extra={"event": "oauth_token_save_failed"},
-        )
-        return _error_page("Could not store the token securely.", 500)
 
-    validator = getattr(request.app.state, "validator", None)
-    if validator is not None:
-        validator.status = "valid"
+@pytest.mark.asyncio
+async def test_validate_5xx_retries_three_times(oauth_env):
+    fake = FakeTwitch()
+    fake.validate_status = 500
+    sleep_calls: list[float] = []
 
-    logger.info(
-        "OAuth completed successfully",
-        extra={"event": "oauth_completed", "user_id": validate_data.get("user_id")},
-    )
-    return _success_page()
+    async def fake_sleep(delay: float) -> None:
+        sleep_calls.append(delay)
+
+    async with validator_env(oauth_env, fake) as (store, client):
+        await store.save("123456", "access-1", "refresh-1", "s", 3600)
+        validator = PeriodicValidator(
+            store, "123456", "test-client-id", client, max_attempts=3, sleep=fake_sleep
+        )
+        status = await validator.validate_once()
+    assert status == STATUS_UNKNOWN
+    assert len(fake.calls) == 3
+    assert len(sleep_calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_validate_429_honors_retry_after(oauth_env):
+    fake = FakeTwitch()
+    call_count = {"n": 0}
+
+    def override(request: httpx.Request):
+        if request.url.path.endswith("/oauth2/validate"):
+            call_count["n"] += 1
+            if call_count["n"] == 1:
+                return httpx.Response(
+                    429, headers={"Retry-After": "7"}, json={"error": "rate"}
+                )
+            return httpx.Response(200, json=fake.validate_json)
+        return None
+
+    fake.handler_override = override
+    sleep_calls: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        sleep_calls.append(delay)
+
+    async with validator_env(oauth_env, fake) as (store, client):
+        await store.save("123456", "access-1", "refresh-1", "s", 3600)
+        validator = PeriodicValidator(
+            store, "123456", "test-client-id", client, max_attempts=3, sleep=fake_sleep
+        )
+        status = await validator.validate_once()
+    assert status == STATUS_VALID
+    assert sleep_calls == [7.0]
+
+
+@pytest.mark.asyncio
+async def test_validator_reads_token_from_token_store(oauth_env):
+    fake = FakeTwitch()
+    async with validator_env(oauth_env, fake) as (store, client):
+        await store.save("123456", "access-abc", "refresh-1", "s", 3600)
+        validator = PeriodicValidator(store, "123456", "test-client-id", client)
+        status = await validator.validate_once()
+        assert status == STATUS_VALID
+        assert fake.calls[0].headers["authorization"] == "OAuth access-abc"
+
+
+@pytest.mark.asyncio
+async def test_validator_does_not_log_tokens(oauth_env, caplog):
+    fake = FakeTwitch()
+    caplog.set_level(logging.INFO)
+    async with validator_env(oauth_env, fake) as (store, client):
+        await store.save("123456", "secret-access-token", "refresh-1", "s", 3600)
+        validator = PeriodicValidator(store, "123456", "test-client-id", client)
+        await validator.validate_once()
+    assert "secret-access-token" not in caplog.text
+
+
+def test_oauth_modules_do_not_use_twitchio():
+    import app.oauth as oauth_module
+    import app.periodic_validator as validator_module
+
+    assert "twitchio" not in inspect.getsource(oauth_module)
+    assert "twitchio" not in inspect.getsource(validator_module)
+
+
+@pytest.mark.asyncio
+async def test_validator_never_calls_token_endpoint(oauth_env):
+    """PeriodicValidator must never POST to /oauth2/token.
+
+    Refresh is deferred to TwitchIO in Phase 3. The validator only calls
+    /oauth2/validate. This guards against accidental manual refresh logic.
+    """
+    fake = FakeTwitch()
+    async with validator_env(oauth_env, fake) as (store, client):
+        await store.save("123456", "access-1", "refresh-1", "s", 3600)
+        validator = PeriodicValidator(store, "123456", "test-client-id", client)
+        await validator.validate_once()
+    token_calls = [c for c in fake.calls if c.url.path.endswith("/oauth2/token")]
+    assert token_calls == []
+    validate_calls = [c for c in fake.calls if c.url.path.endswith("/oauth2/validate")]
+    assert len(validate_calls) >= 1
+
+
+@pytest.mark.asyncio
+async def test_hourly_validator_calls_validate(oauth_env):
+    fake = FakeTwitch()
+    async with validator_env(oauth_env, fake) as (store, client):
+        await store.save("123456", "access-1", "refresh-1", "s", 3600)
+        validator = PeriodicValidator(
+            store, "123456", "test-client-id", client, interval_seconds=0.05
+        )
+        stop = asyncio.Event()
+        task = asyncio.create_task(validator.run(stop))
+        await asyncio.sleep(0.2)
+        stop.set()
+        await task
+    validate_calls = [c for c in fake.calls if c.url.path.endswith("/oauth2/validate")]
+    assert len(validate_calls) >= 2
+
+
+@pytest.mark.asyncio
+async def test_startup_validates_token_once(oauth_env):
+    fake = FakeTwitch()
+    init_engine(os.environ["DATABASE_URL"])
+    await create_all()
+    store = TokenStore(get_session_factory(), oauth_env)
+    await store.save("123456", "access-1", "refresh-1", "s", 3600)
+    await dispose_engine()
+
+    app = make_app(fake)
+    async with running_app(app) as client:
+        for _ in range(20):
+            if any(c.url.path.endswith("/oauth2/validate") for c in fake.calls):
+                break
+            await asyncio.sleep(0.05)
+        health = await client.get("/health")
+    assert health.json()["oauth_status"] == STATUS_VALID
+    assert any(c.url.path.endswith("/oauth2/validate") for c in fake.calls)
+
+
+@pytest.mark.asyncio
+async def test_health_reports_oauth_status_without_tokens(oauth_env):
+    fake = FakeTwitch()
+    app = make_app(fake)
+    async with running_app(app) as client:
+        response = await client.get("/health")
+    payload = response.json()
+    assert "oauth_status" in payload
+    serialised = json.dumps(payload)
+    assert "access_token" not in serialised
+    assert "refresh_token" not in serialised
+
+
+@pytest.mark.asyncio
+async def test_no_tio_tokens_json_created(oauth_env, tmp_path, monkeypatch):
+    """Running the app must not create TwitchIO's default token file.
+
+    The test runs inside a fresh temporary directory so a pre-existing
+    ``.tio.tokens.json`` on the developer machine cannot cause a false
+    failure. It also exercises the full lifespan to confirm no code path
+    touches TwitchIO's default storage.
+    """
+    monkeypatch.chdir(tmp_path)
+    fake = FakeTwitch()
+    app = make_app(fake)
+    async with running_app(app) as client:
+        await client.get("/health")
+    assert not Path(".tio.tokens.json").exists()
