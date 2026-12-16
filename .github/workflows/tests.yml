@@ -3,11 +3,26 @@ name: Run Tests
 
 on:
   push:
+    branches:
+      - main
+      - master
+
+  pull_request:
+
   workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   test:
+    name: Python 3.12 Tests
     runs-on: ubuntu-latest
+    timeout-minutes: 10
 
     steps:
       - name: Checkout repository
@@ -17,12 +32,22 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
 
-      - name: Install dependencies
+      - name: Upgrade pip
+        run: python -m pip install --upgrade pip
+
+      - name: Install project dependencies
+        run: python -m pip install -r requirements.txt
+
+      - name: Install test dependencies
+        run: python -m pip install pytest httpx
+
+      - name: Verify project structure
         run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt
-          pip install pytest httpx
+          python -c "from pathlib import Path; assert Path('app/__init__.py').is_file(); assert Path('tests/test_twitch_foundation.py').is_file(); print('Project structure OK')"
 
       - name: Run tests
-        run: pytest tests/test_twitch_foundation.py -q
+        run: python -m pytest tests/test_twitch_foundation.py -v
+
