@@ -7,3 +7,10 @@ pydantic-settings>=2.6,<3.0
 
 # --- Twitch integration (installed now, used in later phases) ------------
 twitchio>=3.3,<3.4
+
+# --- Phase 2: database, encryption, HTTP client ---------------------------
+cryptography>=43,<45
+sqlalchemy[asyncio]>=2.0,<2.1
+asyncpg>=0.29,<0.31
+aiosqlite>=0.20,<0.21
+httpx>=0.27,<0.29
