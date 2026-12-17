@@ -7,7 +7,6 @@ No real credentials and no real network access are used.
 from __future__ import annotations
 
 import asyncio
-import base64
 import hashlib
 import inspect
 import json
@@ -358,7 +357,7 @@ async def test_callback_rejects_missing_scope(oauth_env):
     fake = FakeTwitch()
     fake.validate_json = {
         **fake.validate_json,
-        "scopes": ["user:read:chat", "user:write:chat"],
+        "scopes": ["user:write:chat"],
     }
     app = make_app(fake)
     async with running_app(app) as client:
@@ -580,6 +579,24 @@ def test_oauth_modules_do_not_use_twitchio():
 
 
 @pytest.mark.asyncio
+async def test_validator_never_calls_token_endpoint(oauth_env):
+    """PeriodicValidator must never POST to /oauth2/token.
+
+    Refresh is deferred to TwitchIO in Phase 3. The validator only calls
+    /oauth2/validate. This guards against accidental manual refresh logic.
+    """
+    fake = FakeTwitch()
+    async with validator_env(oauth_env, fake) as (store, client):
+        await store.save("123456", "access-1", "refresh-1", "s", 3600)
+        validator = PeriodicValidator(store, "123456", "test-client-id", client)
+        await validator.validate_once()
+    token_calls = [c for c in fake.calls if c.url.path.endswith("/oauth2/token")]
+    assert token_calls == []
+    validate_calls = [c for c in fake.calls if c.url.path.endswith("/oauth2/validate")]
+    assert len(validate_calls) >= 1
+
+
+@pytest.mark.asyncio
 async def test_hourly_validator_calls_validate(oauth_env):
     fake = FakeTwitch()
     async with validator_env(oauth_env, fake) as (store, client):
@@ -631,11 +648,16 @@ async def test_health_reports_oauth_status_without_tokens(oauth_env):
 
 @pytest.mark.asyncio
 async def test_no_tio_tokens_json_created(oauth_env, tmp_path, monkeypatch):
+    """Running the app must not create TwitchIO's default token file.
+
+    The test runs inside a fresh temporary directory so a pre-existing
+    ``.tio.tokens.json`` on the developer machine cannot cause a false
+    failure. It also exercises the full lifespan to confirm no code path
+    touches TwitchIO's default storage.
+    """
     monkeypatch.chdir(tmp_path)
     fake = FakeTwitch()
     app = make_app(fake)
-
     async with running_app(app) as client:
         await client.get("/health")
-
     assert not Path(".tio.tokens.json").exists()
