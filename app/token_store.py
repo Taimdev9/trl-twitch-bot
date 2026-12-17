@@ -114,6 +114,34 @@ class TokenStore:
                 row.updated_at = now
                 await session.commit()
 
+    async def update_expiry_if_current(
+        self,
+        user_id: str,
+        access_token: str,
+        refresh_token: str,
+        expires_in: int,
+    ) -> bool:
+        """Update expiry only if the stored credentials still match this token generation."""
+        now = datetime.now(timezone.utc)
+        expires_at = now + timedelta(seconds=max(int(expires_in), 0))
+        async with self._lock:
+            async with self._session_factory() as session:
+                result = await session.execute(
+                    select(OAuthToken).where(OAuthToken.user_id == user_id)
+                )
+                row = result.scalar_one_or_none()
+                if row is None:
+                    return False
+                if (
+                    self._decrypt(row.access_token_encrypted) != access_token
+                    or self._decrypt(row.refresh_token_encrypted) != refresh_token
+                ):
+                    return False
+                row.expires_at = expires_at
+                row.updated_at = now
+                await session.commit()
+                return True
+
     async def delete(self, user_id: str) -> None:
         async with self._lock:
             async with self._session_factory() as session:

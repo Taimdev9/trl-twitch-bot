@@ -16,7 +16,7 @@ from urllib.parse import urlencode
 
 import httpx
 from fastapi import APIRouter, Request
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, RedirectResponse, Response
 
 from app.config import Settings
 from app.token_store import TokenStoreError
@@ -136,7 +136,7 @@ def _require_https(request: Request) -> HTMLResponse | None:
 
 
 @router.get("/oauth/authorize")
-async def authorize(request: Request, force: bool = False) -> HTMLResponse | RedirectResponse:
+async def authorize(request: Request, force: bool = False) -> Response:
     settings: Settings = request.app.state.settings
     if not _oauth_ready(request):
         return _error_page("OAuth is not configured.", 503)

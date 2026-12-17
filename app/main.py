@@ -125,8 +125,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     try:
         yield
     finally:
-        await runtime.stop()
         stop_event.set()
+        if validator is not None:
+            validator.set_enabled(False)
         if validator_task is not None:
             try:
                 await asyncio.wait_for(validator_task, timeout=5)
@@ -136,6 +137,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                     await validator_task
                 except asyncio.CancelledError:
                     pass
+        await runtime.stop()
+        if validator is not None:
+            validator.set_enabled(False)
         await http_client.aclose()
         await dispose_engine()
         logger.info("Application shutting down", extra={"event": "shutdown"})

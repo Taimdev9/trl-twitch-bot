@@ -6,7 +6,7 @@ uvicorn[standard]>=0.30,<1.0
 pydantic-settings>=2.6,<3.0
 
 # --- Twitch integration (installed now, used in later phases) ------------
-twitchio>=3.3,<3.4
+twitchio==3.3.3
 
 # --- Phase 2: database, encryption, HTTP client ---------------------------
 cryptography>=43,<45

@@ -53,6 +53,7 @@ RETRYABLE_STATES = frozenset({RECONNECTING, STARTUP_TIMEOUT, ERROR})
 @dataclass
 class Attempt:
     attempt_id: int
+    bot: Any | None = None
     task: asyncio.Task[Any] | None = None
     ready: bool = False
     welcome: bool = False
@@ -112,6 +113,12 @@ class TwitchRuntime:
     async def stop(self) -> None:
         self._stop_event.set()
         self._reauth_event.set()
+        attempt = self._current_attempt
+        if attempt is not None:
+            attempt.error = STOPPED
+            attempt.ready_event.set()
+            await self._request_close_and_wait(attempt, STOPPED)
+
         task = self._supervisor_task
         if task is not None:
             try:
@@ -125,6 +132,8 @@ class TwitchRuntime:
                     await task
                 except asyncio.CancelledError:
                     pass
+        if attempt is not None:
+            await self._finalize_attempt(attempt)
         await self.request_close("stopped")
         if self._orchestrators:
             await asyncio.wait(
@@ -148,38 +157,72 @@ class TwitchRuntime:
     # Callbacks from the bot
     # ------------------------------------------------------------------
     def on_ready(self, attempt_id: int) -> None:
-        attempt = self._current_attempt
-        if attempt is not None and attempt.attempt_id == attempt_id:
+        attempt = self._active_attempt(attempt_id)
+        if attempt is not None:
             attempt.ready = True
             self._maybe_complete_ready(attempt)
 
     def on_websocket_welcome(self, attempt_id: int) -> None:
-        attempt = self._current_attempt
-        if attempt is not None and attempt.attempt_id == attempt_id:
+        attempt = self._active_attempt(attempt_id)
+        if attempt is not None:
             attempt.welcome = True
             self._maybe_complete_ready(attempt)
 
     def on_subscription_active(self, attempt_id: int) -> None:
-        attempt = self._current_attempt
-        if attempt is not None and attempt.attempt_id == attempt_id:
+        attempt = self._active_attempt(attempt_id)
+        if attempt is not None:
             attempt.subscribed = True
             self._maybe_complete_ready(attempt)
 
-    def on_terminal_signal(self, reason: str, user_id: str | None = None) -> None:
+    def _active_attempt(self, attempt_id: int) -> Attempt | None:
+        attempt = self._current_attempt
+        if (
+            attempt is None
+            or attempt.attempt_id != attempt_id
+            or attempt.finalized
+            or attempt.closing
+        ):
+            return None
+        return attempt
+
+    def on_terminal_signal(
+        self,
+        reason: str,
+        user_id: str | None = None,
+        attempt_id: int | None = None,
+    ) -> None:
+        attempt = self._current_attempt
+        if attempt is None or (
+            attempt_id is not None and attempt.attempt_id != attempt_id
+        ) or attempt.finalized:
+            return
+        attempt.error = reason
+        attempt.ready_event.set()
         self._set_state(reason)
         logger.critical(
             "Terminal Twitch signal received",
             extra={"event": "twitch_terminal_signal", "state": reason, "user_id": user_id},
         )
-        self._schedule_close(reason)
+        self._schedule_close(reason, attempt.attempt_id)
 
-    def on_subscription_revoked(self, status: str | None) -> None:
+    def on_subscription_revoked(
+        self, status: str | None, attempt_id: int | None = None
+    ) -> None:
+        attempt = self._current_attempt
+        if attempt is None or (
+            attempt_id is not None and attempt.attempt_id != attempt_id
+        ) or attempt.finalized:
+            return
         state = _map_revocation_status(status)
+        attempt.error = state
+        attempt.ready_event.set()
         self._set_state(state)
-        self._schedule_close(state)
+        self._schedule_close(state, attempt.attempt_id)
 
     def on_reauthorization_succeeded(self, user_id: str | None = None) -> None:
-        if self.state in AUTH_TERMINAL_STATES:
+        if self.settings.twitch_enabled and (
+            self.state == NO_TOKEN or self.state in AUTH_TERMINAL_STATES
+        ):
             logger.info(
                 "Reauthorization succeeded; clearing terminal state",
                 extra={"event": "twitch_reauth_succeeded", "user_id": user_id},
@@ -231,7 +274,7 @@ class TwitchRuntime:
                 if self.state == STARTUP_FAILED:
                     return
 
-                if self._restart_count >= self.settings.twitch_restart_max_attempts:
+                if self._restart_count > self.settings.twitch_restart_max_attempts:
                     self._set_state(STARTUP_FAILED)
                     return
 
@@ -259,15 +302,13 @@ class TwitchRuntime:
             return
 
         if attempt.error is not None:
-            self._set_state(attempt.error)
+            self._set_state(STOPPED if attempt.error == STOPPED else attempt.error)
             await self._request_close_and_wait(attempt, attempt.error)
             if attempt.error in RETRYABLE_STATES:
                 self._restart_count += 1
             return
 
         self._set_state(CONNECTED)
-        self._restart_count = 0
-
         try:
             if attempt.task is not None:
                 await attempt.task
@@ -278,11 +319,16 @@ class TwitchRuntime:
             self._set_state(attempt.error)
             if attempt.error in RETRYABLE_STATES:
                 self._restart_count += 1
+            await self._finalize_attempt(attempt)
         elif self._stop_event.is_set():
             self._set_state(STOPPED)
+            await self._finalize_attempt(attempt)
         elif self.state not in NON_RETRYABLE_STATES:
             self._set_state(RECONNECTING)
             self._restart_count += 1
+            await self._finalize_attempt(attempt)
+        else:
+            await self._finalize_attempt(attempt)
 
     # ------------------------------------------------------------------
     # Attempt lifecycle
@@ -298,11 +344,9 @@ class TwitchRuntime:
 
             self._next_attempt_id += 1
             attempt_id = self._next_attempt_id
-            attempt = Attempt(attempt_id=attempt_id)
-
             bot = self._bot_factory()
             bot.attempt_id = attempt_id
-            self._bot = bot
+            attempt = Attempt(attempt_id=attempt_id, bot=bot)
             self._current_attempt = attempt
 
             if self._validator is not None:
@@ -313,7 +357,7 @@ class TwitchRuntime:
                 name=f"twitch-bot-attempt-{attempt_id}",
             )
             attempt.task = task
-            task.add_done_callback(lambda _t, aid=attempt_id: self._schedule_finalize(aid))
+            task.add_done_callback(lambda _t, item=attempt: self._schedule_finalize(item))
 
             self._set_state(STARTING)
             return attempt
@@ -338,22 +382,32 @@ class TwitchRuntime:
                     "exception_type": type(exc).__name__,
                 },
             )
-        finally:
             attempt.ready_event.set()
+        else:
+            if not attempt.ready_event.is_set():
+                attempt.error = RECONNECTING
+                attempt.ready_event.set()
 
     def _classify_error(self, exc: Exception) -> str:
         status = getattr(exc, "status", None)
         if status == 401:
             return REAUTH_REQUIRED
         if status == 403:
-            message = ""
             extra = getattr(exc, "extra", None)
+            code = None
             if isinstance(extra, dict):
-                message = str(extra.get("message", ""))
-            message = f"{message} {exc}".lower()
-            if "banned" in message or "ban" in message:
+                for key in ("code", "error_code", "error"):
+                    value = extra.get(key)
+                    if isinstance(value, str):
+                        code = value.strip().lower().replace("-", "_")
+                        break
+            if code in {"chat_user_banned", "user_banned", "banned_user"}:
                 return CHAT_USER_BANNED
-            if "suspend" in message:
+            if code in {
+                "account_suspended",
+                "user_suspended",
+                "suspended_account",
+            }:
                 return ACCOUNT_SUSPENDED
             return CHAT_ACCESS_DENIED
         if isinstance(status, int) and 500 <= status < 600:
@@ -367,46 +421,64 @@ class TwitchRuntime:
             return RECONNECTING
         return RECONNECTING
 
-    def _schedule_finalize(self, attempt_id: int) -> None:
+    def _schedule_finalize(self, attempt: Attempt) -> None:
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
+            attempt.finalized = True
+            attempt.finalize_event.set()
+            if self._current_attempt is attempt:
+                self._current_attempt = None
             return
-        loop.create_task(self._finalize_attempt(attempt_id))
+        loop.create_task(self._finalize_attempt(attempt))
 
-    async def _finalize_attempt(self, attempt_id: int) -> None:
+    async def _finalize_attempt(self, attempt: Attempt) -> None:
         try:
             async with self._task_lock:
-                attempt = self._current_attempt
-                if attempt is None or attempt.attempt_id != attempt_id:
-                    return
                 attempt.finalized = True
-                self._current_attempt = None
                 attempt.finalize_event.set()
+                if self._current_attempt is attempt:
+                    self._current_attempt = None
                 self._maybe_resume_validator()
         except Exception:  # noqa: BLE001
             logger.exception(
                 "Attempt finalizer failed",
-                extra={"event": "attempt_finalize_failed", "attempt_id": attempt_id},
+                extra={"event": "attempt_finalize_failed", "attempt_id": attempt.attempt_id},
             )
+            attempt.finalized = True
+            attempt.finalize_event.set()
+            if self._current_attempt is attempt:
+                self._current_attempt = None
             try:
-                async with self._task_lock:
-                    attempt = self._current_attempt
-                    if attempt is not None and attempt.attempt_id == attempt_id:
-                        self._current_attempt = None
-                        self._maybe_resume_validator()
+                self._maybe_resume_validator()
             except Exception:  # noqa: BLE001
-                pass
+                logger.exception(
+                    "Could not update validator state after finalization",
+                    extra={
+                        "event": "validator_state_update_failed",
+                        "attempt_id": attempt.attempt_id,
+                    },
+                )
 
     # ------------------------------------------------------------------
     # Close orchestration (deadlock-safe, idempotent per attempt)
     # ------------------------------------------------------------------
-    async def request_close(self, reason: str) -> asyncio.Task[Any] | None:
+    async def request_close(
+        self, reason: str, attempt_id: int | None = None
+    ) -> asyncio.Task[Any] | None:
         attempt = self._current_attempt
-        if attempt is None:
+        if attempt is None or (
+            attempt_id is not None and attempt.attempt_id != attempt_id
+        ):
             return None
+        return await self._request_close_attempt(attempt, reason)
 
+    async def _request_close_attempt(
+        self, attempt: Attempt, reason: str
+    ) -> asyncio.Task[Any] | None:
         async with self._attempt_lock:
+            if self._current_attempt is not attempt or attempt.finalized:
+                return None
             if attempt.closing:
                 return None
             attempt.closing = True
@@ -420,7 +492,7 @@ class TwitchRuntime:
         return orchestrator
 
     async def _do_close(self, attempt: Attempt) -> None:
-        bot = self._bot
+        bot = attempt.bot
         if bot is not None:
             try:
                 await asyncio.wait_for(
@@ -449,15 +521,15 @@ class TwitchRuntime:
             except (asyncio.TimeoutError, asyncio.CancelledError):
                 pass
 
-    def _schedule_close(self, reason: str) -> None:
+    def _schedule_close(self, reason: str, attempt_id: int) -> None:
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             return
-        loop.create_task(self.request_close(reason))
+        loop.create_task(self.request_close(reason, attempt_id))
 
     async def _request_close_and_wait(self, attempt: Attempt, reason: str) -> None:
-        orchestrator = await self.request_close(reason)
+        orchestrator = await self._request_close_attempt(attempt, reason)
         if orchestrator is not None:
             try:
                 await asyncio.wait_for(
@@ -467,13 +539,16 @@ class TwitchRuntime:
             except asyncio.TimeoutError:
                 pass
         if attempt.task is not None:
+            if not attempt.task.done():
+                attempt.task.cancel()
             try:
-                await asyncio.wait_for(
-                    asyncio.shield(attempt.task),
-                    timeout=self.settings.twitch_close_timeout_seconds + 2.0,
-                )
-            except (asyncio.TimeoutError, asyncio.CancelledError):
-                pass
+                await attempt.task
+            except asyncio.CancelledError:
+                current_task = asyncio.current_task()
+                if current_task is not None and current_task.cancelling():
+                    raise
+        if attempt.task is None or attempt.task.done():
+            await self._finalize_attempt(attempt)
 
     # ------------------------------------------------------------------
     # Validator ownership
@@ -505,7 +580,9 @@ class TwitchRuntime:
     async def _wait_for_reauth_or_stop(self) -> None:
         if self._stop_event.is_set():
             return
-        self._reauth_event.clear()
+        if self._reauth_event.is_set():
+            self._consume_reauthorization()
+            return
         stop_wait = asyncio.create_task(self._stop_event.wait())
         reauth_wait = asyncio.create_task(self._reauth_event.wait())
         try:
@@ -517,11 +594,15 @@ class TwitchRuntime:
             for task in (stop_wait, reauth_wait):
                 if not task.done():
                     task.cancel()
+            await asyncio.gather(stop_wait, reauth_wait, return_exceptions=True)
 
         if self._reauth_event.is_set() and not self._stop_event.is_set():
-            self._reauth_event.clear()
-            self._restart_count = 0
-            self._set_state(TOKEN_READY)
+            self._consume_reauthorization()
+
+    def _consume_reauthorization(self) -> None:
+        self._reauth_event.clear()
+        self._restart_count = 0
+        self._set_state(TOKEN_READY)
 
     async def _sleep_or_stop(self, delay: float) -> None:
         try:
@@ -531,7 +612,7 @@ class TwitchRuntime:
 
     def _backoff_delay(self) -> float:
         values = self.settings.twitch_restart_backoff_list
-        index = min(self._restart_count, len(values) - 1)
+        index = min(max(self._restart_count - 1, 0), len(values) - 1)
         return values[index]
 
 

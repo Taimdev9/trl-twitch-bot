@@ -14,7 +14,7 @@ from typing import Awaitable, Callable
 
 import httpx
 
-from app.token_store import TokenStore
+from app.token_store import StoredToken, TokenStore
 
 logger = logging.getLogger(__name__)
 
@@ -78,14 +78,22 @@ class PeriodicValidator:
         self._lock = asyncio.Lock()
         self._enabled_event = asyncio.Event()
         self._enabled_event.set()
+        self._generation = 0
+        self._generation_event = asyncio.Event()
         self.status = STATUS_NOT_CONFIGURED
 
     def set_enabled(self, enabled: bool) -> None:
         """Allow or prevent validation. Called only by the TwitchRuntime."""
+        if self._enabled_event.is_set() == enabled:
+            return
+        previous_generation_event = self._generation_event
+        self._generation += 1
+        self._generation_event = asyncio.Event()
         if enabled:
             self._enabled_event.set()
         else:
             self._enabled_event.clear()
+        previous_generation_event.set()
 
     @property
     def enabled(self) -> bool:
@@ -105,12 +113,23 @@ class PeriodicValidator:
             if not self._enabled_event.is_set():
                 return self.status
 
+            generation = self._generation
             token = await self._token_store.load_primary()
+            if not self._generation_is_current(generation):
+                return self.status
             if token is None:
-                return self._set_status(STATUS_NOT_CONFIGURED)
+                latest_token = await self._token_store.load_primary()
+                if not self._generation_is_current(generation):
+                    return self.status
+                if latest_token is not None:
+                    token = latest_token
+                else:
+                    return self._set_status(STATUS_NOT_CONFIGURED)
 
             attempt = 0
             while True:
+                if not await self._token_is_current(generation, token):
+                    return self.status
                 attempt += 1
                 try:
                     response = await self._http_client.get(
@@ -123,15 +142,26 @@ class PeriodicValidator:
                         extra={"event": "oauth_validate_network_error", "attempt": attempt},
                     )
                     if attempt >= self._max_attempts:
-                        return self._set_status(STATUS_UNKNOWN)
-                    await self._sleep(self._retry_backoff_seconds)
+                        return await self._set_status_if_current(
+                            STATUS_UNKNOWN, generation, token
+                        )
+                    if not await self._retry_if_current(
+                        self._retry_backoff_seconds, generation, token
+                    ):
+                        return self.status
                     continue
 
                 if response.status_code == 200:
                     try:
                         data = response.json()
                     except ValueError:
-                        return self._set_status(STATUS_UNKNOWN)
+                        return await self._set_status_if_current(
+                            STATUS_UNKNOWN, generation, token
+                        )
+                    if not isinstance(data, dict):
+                        return await self._set_status_if_current(
+                            STATUS_UNKNOWN, generation, token
+                        )
                     if (
                         data.get("client_id") != self._client_id
                         or data.get("user_id") != self._expected_broadcaster_id
@@ -140,14 +170,37 @@ class PeriodicValidator:
                             "OAuth validation identity mismatch",
                             extra={"event": "oauth_validate_identity_mismatch"},
                         )
-                        return self._set_status(STATUS_REAUTH_REQUIRED)
+                        return await self._set_status_if_current(
+                            STATUS_REAUTH_REQUIRED, generation, token
+                        )
                     expires_in = data.get("expires_in")
                     if isinstance(expires_in, int):
-                        await self._token_store.update_expiry(token.user_id, expires_in)
+                        update_if_current = getattr(
+                            self._token_store, "update_expiry_if_current", None
+                        )
+                        if update_if_current is not None:
+                            updated = await update_if_current(
+                                token.user_id,
+                                token.access_token,
+                                token.refresh_token,
+                                expires_in,
+                            )
+                            if not updated:
+                                return self.status
+                        else:
+                            if not await self._token_is_current(generation, token):
+                                return self.status
+                            await self._token_store.update_expiry(
+                                token.user_id, expires_in
+                            )
+                    if not self._generation_is_current(generation):
+                        return self.status
                     return self._set_status(STATUS_VALID)
 
                 if response.status_code == 401:
-                    return self._set_status(STATUS_REAUTH_REQUIRED)
+                    return await self._set_status_if_current(
+                        STATUS_REAUTH_REQUIRED, generation, token
+                    )
 
                 if response.status_code == 429:
                     retry_after = _parse_retry_after(response.headers.get("retry-after"))
@@ -156,13 +209,18 @@ class PeriodicValidator:
                         extra={"event": "oauth_validate_rate_limited", "attempt": attempt},
                     )
                     if attempt >= self._max_attempts:
-                        return self._set_status(STATUS_UNKNOWN)
+                        return await self._set_status_if_current(
+                            STATUS_UNKNOWN, generation, token
+                        )
                     delay = (
                         retry_after
                         if retry_after is not None
                         else self._retry_backoff_seconds
                     )
-                    await self._sleep(min(delay, self._max_retry_after_seconds))
+                    if not await self._retry_if_current(
+                        min(delay, self._max_retry_after_seconds), generation, token
+                    ):
+                        return self.status
                     continue
 
                 if 500 <= response.status_code < 600:
@@ -175,8 +233,13 @@ class PeriodicValidator:
                         },
                     )
                     if attempt >= self._max_attempts:
-                        return self._set_status(STATUS_UNKNOWN)
-                    await self._sleep(self._retry_backoff_seconds)
+                        return await self._set_status_if_current(
+                            STATUS_UNKNOWN, generation, token
+                        )
+                    if not await self._retry_if_current(
+                        self._retry_backoff_seconds, generation, token
+                    ):
+                        return self.status
                     continue
 
                 logger.error(
@@ -186,32 +249,96 @@ class PeriodicValidator:
                         "status": response.status_code,
                     },
                 )
-                return self._set_status(STATUS_REAUTH_REQUIRED)
+                return await self._set_status_if_current(
+                    STATUS_REAUTH_REQUIRED, generation, token
+                )
+
+    def _generation_is_current(self, generation: int) -> bool:
+        return (
+            self._enabled_event.is_set()
+            and self._generation == generation
+        )
+
+    async def _token_is_current(
+        self, generation: int, token: StoredToken
+    ) -> bool:
+        if not self._generation_is_current(generation):
+            return False
+        latest = await self._token_store.load_primary()
+        if not self._generation_is_current(generation) or latest is None:
+            return False
+        return (
+            latest.user_id == token.user_id
+            and latest.access_token == token.access_token
+            and latest.refresh_token == token.refresh_token
+        )
+
+    async def _set_status_if_current(
+        self, status: str, generation: int, token: StoredToken
+    ) -> str:
+        if not await self._token_is_current(generation, token):
+            return self.status
+        return self._set_status(status)
+
+    async def _retry_if_current(
+        self, delay: float, generation: int, token: object
+    ) -> bool:
+        if not await self._token_is_current(generation, token):
+            return False
+
+        generation_event = self._generation_event
+        sleep_task = asyncio.create_task(self._sleep(delay))
+        generation_task = asyncio.create_task(generation_event.wait())
+        try:
+            await asyncio.wait(
+                {sleep_task, generation_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+        finally:
+            for task in (sleep_task, generation_task):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(sleep_task, generation_task, return_exceptions=True)
+        return await self._token_is_current(generation, token)
 
     async def run(self, stop_event: asyncio.Event) -> None:
         while not stop_event.is_set():
             if not self._enabled_event.is_set():
                 stop_wait = asyncio.create_task(stop_event.wait())
                 enabled_wait = asyncio.create_task(self._enabled_event.wait())
-                _, pending = await asyncio.wait(
-                    {stop_wait, enabled_wait},
-                    return_when=asyncio.FIRST_COMPLETED,
-                )
-                for task in pending:
-                    task.cancel()
+                try:
+                    await asyncio.wait(
+                        {stop_wait, enabled_wait},
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                finally:
+                    for task in (stop_wait, enabled_wait):
+                        if not task.done():
+                            task.cancel()
+                    await asyncio.gather(
+                        stop_wait, enabled_wait, return_exceptions=True
+                    )
                 continue
 
             await self.validate_once()
             if stop_event.is_set():
                 break
 
+            generation_event = self._generation_event
+            interval_wait = asyncio.create_task(
+                asyncio.sleep(self._interval_seconds)
+            )
             stop_wait = asyncio.create_task(stop_event.wait())
+            generation_wait = asyncio.create_task(generation_event.wait())
             try:
-                await asyncio.wait_for(
-                    asyncio.shield(stop_wait), timeout=self._interval_seconds
+                await asyncio.wait(
+                    {interval_wait, stop_wait, generation_wait},
+                    return_when=asyncio.FIRST_COMPLETED,
                 )
-            except asyncio.TimeoutError:
-                pass
             finally:
-                if not stop_wait.done():
-                    stop_wait.cancel()
+                for task in (interval_wait, stop_wait, generation_wait):
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(
+                    interval_wait, stop_wait, generation_wait, return_exceptions=True
+                )
