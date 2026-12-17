@@ -44,6 +44,12 @@ from app.periodic_validator import (
 from app.token_store import TokenStore, TokenStoreError
 
 
+def test_oauth_routes_register_with_fastapi() -> None:
+    paths = create_app().openapi()["paths"]
+    assert "/oauth/authorize" in paths
+    assert "/oauth/callback" in paths
+
+
 @pytest.fixture(autouse=True)
 def _clear_settings_cache():
     get_settings.cache_clear()
@@ -568,6 +574,89 @@ async def test_validator_does_not_log_tokens(oauth_env, caplog):
         validator = PeriodicValidator(store, "123456", "test-client-id", client)
         await validator.validate_once()
     assert "secret-access-token" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_validator_stops_retries_when_disabled(oauth_env):
+    fake = FakeTwitch()
+    fake.validate_status = 500
+    validator = None
+
+    async def disable_during_backoff(delay: float) -> None:
+        assert validator is not None
+        validator.set_enabled(False)
+        await asyncio.sleep(10)
+
+    async with validator_env(oauth_env, fake) as (store, client):
+        await store.save("123456", "access-1", "refresh-1", "s", 3600)
+        validator = PeriodicValidator(
+            store,
+            "123456",
+            "test-client-id",
+            client,
+            max_attempts=3,
+            sleep=disable_during_backoff,
+        )
+        validator.status = STATUS_VALID
+        status = await validator.validate_once()
+
+    assert status == STATUS_VALID
+    assert len(fake.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_validator_ignores_response_after_being_disabled(oauth_env):
+    request_started = asyncio.Event()
+    release_response = asyncio.Event()
+
+    class BlockingClient:
+        async def get(self, *args, **kwargs):
+            request_started.set()
+            await release_response.wait()
+            return httpx.Response(401)
+
+    async with validator_env(oauth_env, FakeTwitch()) as (store, _client):
+        await store.save("123456", "access-1", "refresh-1", "s", 3600)
+        validator = PeriodicValidator(
+            store, "123456", "test-client-id", BlockingClient()  # type: ignore[arg-type]
+        )
+        validator.status = STATUS_UNKNOWN
+        validation = asyncio.create_task(validator.validate_once())
+        await request_started.wait()
+        validator.set_enabled(False)
+        release_response.set()
+        assert await validation == STATUS_UNKNOWN
+        assert validator.status == STATUS_UNKNOWN
+
+
+@pytest.mark.asyncio
+async def test_validator_ignores_stale_token_generation(oauth_env):
+    class RotatingClient:
+        async def get(self, *args, **kwargs):
+            await store.save(
+                "123456", "access-2", "refresh-2", "s", 3600
+            )
+            return httpx.Response(
+                200,
+                json={
+                    "client_id": "test-client-id",
+                    "user_id": "123456",
+                    "expires_in": 1800,
+                },
+            )
+
+    async with validator_env(oauth_env, FakeTwitch()) as (store, _client):
+        await store.save("123456", "access-1", "refresh-1", "s", 3600)
+        validator = PeriodicValidator(
+            store, "123456", "test-client-id", RotatingClient()  # type: ignore[arg-type]
+        )
+        validator.status = STATUS_UNKNOWN
+
+        assert await validator.validate_once() == STATUS_UNKNOWN
+        assert validator.status == STATUS_UNKNOWN
+        current = await store.load_primary()
+        assert current is not None
+        assert current.access_token == "access-2"
 
 
 def test_oauth_modules_do_not_use_twitchio():

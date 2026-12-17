@@ -103,14 +103,6 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     )
     app.state.twitch_runtime = runtime
 
-    if validator is not None and settings.twitch_enabled and token_store is not None:
-        try:
-            existing = await token_store.load_primary()
-        except Exception:  # noqa: BLE001
-            existing = None
-        if existing is not None:
-            validator.set_enabled(False)
-
     await runtime.start()
 
     validator_task: asyncio.Task[None] | None = None
@@ -125,8 +117,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     try:
         yield
     finally:
-        await runtime.stop()
         stop_event.set()
+        await runtime.stop()
         if validator_task is not None:
             try:
                 await asyncio.wait_for(validator_task, timeout=5)

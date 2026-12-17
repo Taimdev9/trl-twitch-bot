@@ -116,7 +116,14 @@ class TRLBot(commands.Bot):
             broadcaster_user_id=broadcaster_id,
             user_id=user_id,
         )
-        await self.subscribe_websocket(subscription, as_bot=True)
+        response = await self.subscribe_websocket(subscription, as_bot=True)
+        response_data = response.get("data") if isinstance(response, dict) else None
+        confirmed = isinstance(response_data, list) and any(
+            isinstance(item, dict) and item.get("type") == "channel.chat.message"
+            for item in response_data
+        )
+        if not confirmed and not self._has_chat_subscription():
+            raise RuntimeError("Twitch did not confirm the chat subscription.")
         self._notify_subscribed()
 
     # ------------------------------------------------------------------
@@ -197,7 +204,7 @@ class TRLBot(commands.Bot):
             extra={"event": "subscription_revoked", "status": status},
         )
         if self._runtime is not None:
-            self._runtime.on_subscription_revoked(status)
+            self._runtime.on_subscription_revoked(status, self.attempt_id)
 
     async def event_error(self, payload: Any) -> None:
         exception = getattr(payload, "exception", None)
@@ -214,7 +221,7 @@ class TRLBot(commands.Bot):
     # ------------------------------------------------------------------
     def _signal_terminal(self, reason: str, user_id: str | None) -> None:
         if self._runtime is not None:
-            self._runtime.on_terminal_signal(reason, user_id)
+            self._runtime.on_terminal_signal(reason, user_id, self.attempt_id)
 
 
 def _revocation_status(payload: Any) -> str | None:

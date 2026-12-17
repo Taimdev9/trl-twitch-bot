@@ -54,6 +54,9 @@ jobs:
       - name: Run Phase 2 OAuth tests
         run: python -m pytest tests/test_oauth.py -v
 
+      - name: Run Phase 3 runtime tests
+        run: python -m pytest tests/test_twitch_runtime.py -v
+
       - name: Run complete test suite
         run: python -m pytest -q
 
