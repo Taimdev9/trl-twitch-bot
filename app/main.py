@@ -20,6 +20,7 @@ from app.oauth_state import OAuthStateStore
 from app.periodic_validator import PeriodicValidator, STATUS_NOT_CONFIGURED
 from app.token_store import TokenStore, TokenStoreError
 from app.twitch_bot import TRLBot, create_bot
+from app.twitch_runtime import CONNECTED, TwitchRuntime
 
 logger = logging.getLogger(__name__)
 
@@ -34,6 +35,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.bot_started = False
     app.state.bot_connected = False
     app.state.validator = None
+    app.state.twitch_runtime = None
 
     logger.info(
         "Application starting",
@@ -50,14 +52,14 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     await create_all()
     session_factory = get_session_factory()
     app.state.session_factory = session_factory
-
     app.state.oauth_state_store = OAuthStateStore(session_factory)
 
     token_store: TokenStore | None = None
     if settings.token_encryption_key is not None:
         try:
             token_store = TokenStore(
-                session_factory, settings.token_encryption_key.get_secret_value()
+                session_factory,
+                settings.token_encryption_key.get_secret_value(),
             )
         except TokenStoreError:
             logger.exception("Invalid TOKEN_ENCRYPTION_KEY; OAuth is disabled.")
@@ -71,24 +73,19 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     http_client: httpx.AsyncClient = http_client_factory()
     app.state.http_client = http_client
 
+    # Phase 1/2 compatibility: prepare a bot instance for inspection.
     if settings.twitch_enabled:
-        bot: TRLBot | None = create_bot(settings)
-        if bot is not None:
-            app.state.bot = bot
+        prepared = create_bot(settings, token_store=token_store)
+        if prepared is not None:
+            app.state.bot = prepared
             logger.info(
-                "Twitch bot instance prepared but not started in Phase 2.",
-                extra={
-                    "event": "bot_prepared",
-                    "twitch_channel": settings.twitch_channel,
-                },
+                "Twitch bot instance prepared",
+                extra={"event": "bot_prepared", "twitch_channel": settings.twitch_channel},
             )
         else:
             logger.warning("Twitch integration enabled but bot could not be created.")
 
     validator: PeriodicValidator | None = None
-    validator_task: asyncio.Task[None] | None = None
-    stop_event = asyncio.Event()
-
     if token_store is not None and settings.oauth_configured:
         validator = PeriodicValidator(
             token_store=token_store,
@@ -97,6 +94,28 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             http_client=http_client,
         )
         app.state.validator = validator
+
+    runtime = TwitchRuntime(
+        settings=settings,
+        token_store=token_store,
+        bot_factory=lambda: TRLBot(settings, token_store=token_store, runtime=runtime),
+        validator=validator,
+    )
+    app.state.twitch_runtime = runtime
+
+    if validator is not None and settings.twitch_enabled and token_store is not None:
+        try:
+            existing = await token_store.load_primary()
+        except Exception:  # noqa: BLE001
+            existing = None
+        if existing is not None:
+            validator.set_enabled(False)
+
+    await runtime.start()
+
+    validator_task: asyncio.Task[None] | None = None
+    stop_event = asyncio.Event()
+    if validator is not None:
         validator_task = asyncio.create_task(
             validator.run(stop_event), name="oauth-periodic-validator"
         )
@@ -106,6 +125,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     try:
         yield
     finally:
+        await runtime.stop()
         stop_event.set()
         if validator_task is not None:
             try:
@@ -137,12 +157,16 @@ def create_app() -> FastAPI:
         current: Settings = application.state.settings
         validator = getattr(application.state, "validator", None)
         oauth_status = validator.status if validator is not None else STATUS_NOT_CONFIGURED
+        runtime = getattr(application.state, "twitch_runtime", None)
+        twitch_status = runtime.state if runtime is not None else "disabled"
         return {
             "status": "ok",
             "service": current.app_name,
             "version": __version__,
             "environment": current.environment,
             "oauth_status": oauth_status,
+            "twitch_status": twitch_status,
+            "twitch_connected": twitch_status == CONNECTED,
             "timestamp": datetime.now(timezone.utc).isoformat(),
         }
 
