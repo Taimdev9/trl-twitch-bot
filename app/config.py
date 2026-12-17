@@ -50,6 +50,12 @@ class Settings(BaseSettings):
     oauth_cookie_name: str = Field(default="oauth_browser_token")
     oauth_state_ttl_seconds: int = Field(default=600, ge=60, le=3600)
 
+    # --- Phase 3: Twitch chat runtime ------------------------------------
+    twitch_startup_timeout_seconds: float = Field(default=60.0, ge=1.0, le=600.0)
+    twitch_close_timeout_seconds: float = Field(default=5.0, ge=0.5, le=60.0)
+    twitch_restart_max_attempts: int = Field(default=5, ge=0, le=20)
+    twitch_restart_backoff_seconds: str = Field(default="5,15,60,300")
+
     @field_validator("log_level", mode="before")
     @classmethod
     def _normalize_log_level(cls, value: object) -> object:
@@ -74,6 +80,34 @@ class Settings(BaseSettings):
             and self.expected_broadcaster_id
             and self.owner_auth_username
             and self.owner_auth_password
+        )
+
+    @property
+    def twitch_restart_backoff_list(self) -> list[float]:
+        values: list[float] = []
+        for part in self.twitch_restart_backoff_seconds.split(","):
+            part = part.strip()
+            if not part:
+                continue
+            try:
+                values.append(max(float(part), 0.0))
+            except ValueError:
+                continue
+        return values or [5.0]
+
+    @property
+    def twitch_account_ids_match(self) -> bool:
+        """Model-specific check for the Installed Chatbot account model.
+
+        Twitch itself does not require bot_id == broadcaster_id. For this
+        single-broadcaster Installed Chatbot, the broadcaster owns and operates
+        the bot, so the IDs must match for ``as_bot=True`` to select the
+        correct token unambiguously.
+        """
+        return bool(
+            self.twitch_bot_id
+            and self.expected_broadcaster_id
+            and self.twitch_bot_id == self.expected_broadcaster_id
         )
 
 
