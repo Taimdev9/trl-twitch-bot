@@ -448,7 +448,7 @@ async def test_save_updates_same_user(oauth_env):
 @pytest.mark.asyncio
 async def test_invalid_fernet_key_raises(oauth_env):
     with pytest.raises(TokenStoreError):
-        TokenStore(get_session_factory(), "not-a-valid-fernet-key")
+        TokenStore(None, "not-a-valid-fernet-key")  # type: ignore[arg-type]
 
 
 @pytest.mark.asyncio
@@ -629,5 +629,13 @@ async def test_health_reports_oauth_status_without_tokens(oauth_env):
     assert "refresh_token" not in serialised
 
 
-def test_no_tio_tokens_json_created():
+@pytest.mark.asyncio
+async def test_no_tio_tokens_json_created(oauth_env, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    fake = FakeTwitch()
+    app = make_app(fake)
+
+    async with running_app(app) as client:
+        await client.get("/health")
+
     assert not Path(".tio.tokens.json").exists()

@@ -42,12 +42,18 @@ jobs:
         run: python -m pip install -r requirements.txt
 
       - name: Install test dependencies
-        run: python -m pip install pytest httpx
+        run: python -m pip install pytest httpx pytest-asyncio
 
       - name: Verify project structure
         run: |
           python -c "from pathlib import Path; assert Path('app/__init__.py').is_file(); assert Path('tests/test_twitch_foundation.py').is_file(); print('Project structure OK')"
 
-      - name: Run tests
+      - name: Run Phase 1 tests
         run: python -m pytest tests/test_twitch_foundation.py -v
+
+      - name: Run Phase 2 OAuth tests
+        run: python -m pytest tests/test_oauth.py -v
+
+      - name: Run complete test suite
+        run: python -m pytest -q
 
