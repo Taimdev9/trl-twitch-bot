@@ -1,9 +1,9 @@
 """Twitch OAuth Authorization Code flow for an Installed Chatbot.
 
-Phase 2 scope:
-- /oauth/authorize (owner-protected) and /oauth/callback.
-- Token exchange and validation directly via HTTPX.
-- No TwitchIO calls: no login(), no start(), no add_token().
+Phase 3 changes:
+- ``OAUTH_SCOPES`` reduced to ``("user:read:chat",)`` (read-only chat).
+- After a successful token save + validate, notify the TwitchRuntime so it
+  can clear terminal auth states and start a fresh connection attempt.
 """
 
 from __future__ import annotations
@@ -16,7 +16,7 @@ from urllib.parse import urlencode
 
 import httpx
 from fastapi import APIRouter, Request
-from fastapi.responses import HTMLResponse, RedirectResponse, Response
+from fastapi.responses import HTMLResponse, RedirectResponse
 
 from app.config import Settings
 from app.token_store import TokenStoreError
@@ -31,9 +31,6 @@ VALIDATE_URL = "https://id.twitch.tv/oauth2/validate"
 
 OAUTH_SCOPES = (
     "user:read:chat",
-    "user:write:chat",
-    "moderator:manage:chat_messages",
-    "moderator:manage:banned_users",
 )
 
 _NO_STORE = "no-store, no-cache, must-revalidate"
@@ -139,7 +136,7 @@ def _require_https(request: Request) -> HTMLResponse | None:
 
 
 @router.get("/oauth/authorize")
-async def authorize(request: Request, force: bool = False) -> Response:
+async def authorize(request: Request, force: bool = False) -> HTMLResponse | RedirectResponse:
     settings: Settings = request.app.state.settings
     if not _oauth_ready(request):
         return _error_page("OAuth is not configured.", 503)
@@ -356,6 +353,10 @@ async def callback(
     validator = getattr(request.app.state, "validator", None)
     if validator is not None:
         validator.status = "valid"
+
+    runtime = getattr(request.app.state, "twitch_runtime", None)
+    if runtime is not None:
+        runtime.on_reauthorization_succeeded(validate_data.get("user_id"))
 
     logger.info(
         "OAuth completed successfully",
