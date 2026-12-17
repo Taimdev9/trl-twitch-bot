@@ -143,6 +143,28 @@ def make_runtime(settings: Settings, token_store: FakeTokenStore, bot_factory, v
     )
 
 
+async def assert_no_runtime_tasks() -> None:
+    prefixes = (
+        "twitch-runtime-supervisor",
+        "twitch-bot-attempt-",
+        "twitch-close-",
+        "twitch-bot-close-",
+    )
+    for _ in range(3):
+        await asyncio.sleep(0)
+    pending = [
+        task
+        for task in asyncio.all_tasks()
+        if task is not asyncio.current_task()
+        and not task.done()
+        and task.get_name().startswith(prefixes)
+    ]
+    if pending:
+        _, pending_set = await asyncio.wait(pending, timeout=0.1)
+        pending = list(pending_set)
+    assert pending == []
+
+
 @pytest.mark.asyncio
 async def test_runtime_disabled_does_not_start():
     settings = make_settings(twitch_enabled=False)
@@ -204,6 +226,265 @@ async def test_runtime_connects_and_closes():
     await runtime.stop()
     assert runtime.state == STOPPED
     assert bot_holder["bot"].close_calls >= 1
+    assert runtime.current_attempt is None
+    await assert_no_runtime_tasks()
+
+
+@pytest.mark.asyncio
+async def test_stop_normal_shutdown_finalizes_attempt_and_stops_supervisor():
+    settings = make_settings()
+    runtime = make_runtime(
+        settings,
+        FakeTokenStore(FakeToken()),
+        lambda: FakeBot(runtime, "hang"),  # type: ignore[arg-type]
+    )
+
+    await runtime.start()
+    assert await runtime.wait_for_state(CONNECTED)
+    attempt = runtime.current_attempt
+    supervisor = runtime._supervisor_task  # noqa: SLF001
+    assert attempt is not None and supervisor is not None
+
+    await runtime.stop()
+
+    assert runtime.state == STOPPED
+    assert runtime.current_attempt is None
+    assert attempt.finalized
+    assert attempt.finalize_event.is_set()
+    assert supervisor.done()
+    await assert_no_runtime_tasks()
+
+
+@pytest.mark.asyncio
+async def test_stop_waits_for_attempt_task_that_responds_to_cancellation():
+    class CancellationBot(FakeBot):
+        def __init__(self, runtime: TwitchRuntime) -> None:
+            super().__init__(runtime, "hang")
+            self.cancelled = asyncio.Event()
+
+        async def start(self, **kwargs: Any) -> None:
+            self.start_calls.append(kwargs)
+            self.runtime.on_websocket_welcome(self.attempt_id)
+            self.runtime.on_subscription_active(self.attempt_id)
+            self.runtime.on_ready(self.attempt_id)
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                self.cancelled.set()
+                raise
+
+    bots: list[CancellationBot] = []
+
+    def factory() -> CancellationBot:
+        bot = CancellationBot(runtime)
+        bots.append(bot)
+        return bot
+
+    runtime = make_runtime(make_settings(), FakeTokenStore(FakeToken()), factory)
+    await runtime.start()
+    assert await runtime.wait_for_state(CONNECTED)
+    await runtime.stop()
+
+    assert bots[0].cancelled.is_set()
+    assert runtime.current_attempt is None
+    await assert_no_runtime_tasks()
+
+
+@pytest.mark.asyncio
+async def test_delayed_bot_close_is_cancelled_within_shared_shutdown_budget():
+    class DelayedCloseBot(FakeBot):
+        def __init__(self, runtime: TwitchRuntime) -> None:
+            super().__init__(runtime, "hang")
+            self.close_started = asyncio.Event()
+            self.close_cancelled = asyncio.Event()
+
+        async def close(self) -> None:
+            self.close_started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                self.close_cancelled.set()
+                raise
+
+    bots: list[DelayedCloseBot] = []
+
+    def factory() -> DelayedCloseBot:
+        bot = DelayedCloseBot(runtime)
+        bots.append(bot)
+        return bot
+
+    runtime = make_runtime(make_settings(), FakeTokenStore(FakeToken()), factory)
+    await runtime.start()
+    assert await runtime.wait_for_state(CONNECTED)
+    started_at = asyncio.get_running_loop().time()
+    await runtime.stop()
+    elapsed = asyncio.get_running_loop().time() - started_at
+
+    assert bots[0].close_started.is_set()
+    await asyncio.wait_for(bots[0].close_cancelled.wait(), timeout=0.1)
+    assert bots[0].close_cancelled.is_set()
+    assert elapsed <= make_settings().twitch_close_timeout_seconds + 0.05
+    assert runtime.current_attempt is None
+    await assert_no_runtime_tasks()
+
+
+@pytest.mark.asyncio
+async def test_task_ignoring_cancellation_is_detached_after_shutdown_deadline():
+    class CancellationResistantBot(FakeBot):
+        def __init__(self, runtime: TwitchRuntime) -> None:
+            super().__init__(runtime, "hang")
+            self.cancelled = asyncio.Event()
+            self.release = asyncio.Event()
+
+        async def start(self, **kwargs: Any) -> None:
+            self.start_calls.append(kwargs)
+            self.runtime.on_websocket_welcome(self.attempt_id)
+            self.runtime.on_subscription_active(self.attempt_id)
+            self.runtime.on_ready(self.attempt_id)
+            while not self.release.is_set():
+                try:
+                    await self.release.wait()
+                except asyncio.CancelledError:
+                    self.cancelled.set()
+
+    bots: list[CancellationResistantBot] = []
+
+    def factory() -> CancellationResistantBot:
+        bot = CancellationResistantBot(runtime)
+        bots.append(bot)
+        return bot
+
+    runtime = make_runtime(make_settings(), FakeTokenStore(FakeToken()), factory)
+    await runtime.start()
+    assert await runtime.wait_for_state(CONNECTED)
+    attempt = runtime.current_attempt
+    assert attempt is not None and attempt.task is not None
+
+    await runtime.stop()
+
+    assert bots[0].cancelled.is_set()
+    assert attempt.finalized
+    assert runtime.current_attempt is None
+    assert not attempt.task.done()
+
+    bots[0].release.set()
+    done, pending = await asyncio.wait({attempt.task}, timeout=0.5)
+    assert done == {attempt.task}
+    assert pending == set()
+    await assert_no_runtime_tasks()
+
+
+@pytest.mark.asyncio
+async def test_supervisor_cancellation_is_not_swallowed_during_shutdown():
+    runtime = make_runtime(
+        make_settings(),
+        FakeTokenStore(FakeToken()),
+        lambda: FakeBot(runtime, "hang"),  # type: ignore[arg-type]
+    )
+    await runtime.start()
+    assert await runtime.wait_for_state(CONNECTED)
+    supervisor = runtime._supervisor_task  # noqa: SLF001
+    assert supervisor is not None
+
+    shutdown = asyncio.create_task(runtime.stop())
+    await asyncio.sleep(0)
+    supervisor.cancel()
+    await shutdown
+
+    assert supervisor.cancelled()
+    assert runtime.state == STOPPED
+    assert runtime.current_attempt is None
+    await assert_no_runtime_tasks()
+
+
+@pytest.mark.asyncio
+async def test_closing_finalized_old_attempt_does_not_close_new_attempt():
+    bots: list[FakeBot] = []
+
+    def factory() -> FakeBot:
+        bot = FakeBot(runtime, "hang")
+        bots.append(bot)
+        return bot
+
+    runtime = make_runtime(
+        make_settings(),
+        FakeTokenStore(FakeToken()),
+        factory,
+    )
+    old_attempt = await runtime._create_attempt()  # noqa: SLF001
+    assert old_attempt is not None
+    await asyncio.sleep(0)
+    await runtime._finalize_attempt(old_attempt)  # noqa: SLF001
+
+    new_attempt = await runtime._create_attempt()  # noqa: SLF001
+    assert new_attempt is not None
+    assert runtime.current_attempt is new_attempt
+    new_state = runtime.state
+
+    assert await runtime._request_close_attempt(  # noqa: SLF001
+        old_attempt, "stale-close"
+    ) is None
+    assert bots[0].close_calls == 0
+    assert new_attempt.bot.close_calls == 0
+
+    assert old_attempt.task is not None
+    old_attempt.task.cancel()
+    await asyncio.wait({old_attempt.task}, timeout=0.1)
+    await asyncio.sleep(0)
+    assert runtime.current_attempt is new_attempt
+    assert runtime.state == new_state
+
+    await runtime.stop()
+    await assert_no_runtime_tasks()
+
+
+@pytest.mark.asyncio
+async def test_stop_uses_one_total_shutdown_deadline():
+    class DelayedCloseBot(FakeBot):
+        async def close(self) -> None:
+            await asyncio.Event().wait()
+
+    runtime = make_runtime(
+        make_settings(),
+        FakeTokenStore(FakeToken()),
+        lambda: DelayedCloseBot(runtime, "hang"),  # type: ignore[arg-type]
+    )
+    await runtime.start()
+    assert await runtime.wait_for_state(CONNECTED)
+    deadline_budget = runtime.settings.twitch_close_timeout_seconds
+
+    started_at = asyncio.get_running_loop().time()
+    await runtime.stop()
+    elapsed = asyncio.get_running_loop().time() - started_at
+
+    assert elapsed <= deadline_budget + 0.05
+    assert runtime.current_attempt is None
+    await assert_no_runtime_tasks()
+
+
+@pytest.mark.asyncio
+async def test_validator_stays_disabled_from_shutdown_start():
+    validator = FakeValidator()
+    runtime = make_runtime(
+        make_settings(),
+        FakeTokenStore(FakeToken()),
+        lambda: FakeBot(runtime, "hang"),  # type: ignore[arg-type]
+        validator,
+    )
+    await runtime.start()
+    assert await runtime.wait_for_state(CONNECTED)
+    attempt = runtime.current_attempt
+    assert attempt is not None
+
+    attempt.bot.close = lambda: asyncio.Event().wait()  # type: ignore[method-assign]
+    shutdown = asyncio.create_task(runtime.stop())
+    await asyncio.sleep(0)
+    assert runtime._stopping  # noqa: SLF001
+    assert validator.enabled is False
+    await shutdown
+
+    assert validator.enabled is False
+    assert validator.calls[-1] is False
 
 
 @pytest.mark.asyncio
