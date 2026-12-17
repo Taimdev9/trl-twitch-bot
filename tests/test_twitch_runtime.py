@@ -6,14 +6,18 @@ No real Twitch connection and no real credentials are used.
 from __future__ import annotations
 
 import asyncio
+import ast
+import inspect
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Any
 
+import httpx
 import pytest
 
 from app.config import Settings
 from app.oauth import OAUTH_SCOPES
+from app.periodic_validator import PeriodicValidator
 from app.twitch_bot import MissingChatScopeError, TokenPersistError, TRLBot
 from app.twitch_runtime import (
     ACCOUNT_SUSPENDED,
@@ -434,7 +438,88 @@ async def test_validator_paused_during_attempt_and_resumed_after_stop():
     assert validator.enabled is False
     await runtime.stop()
     assert runtime.state == STOPPED
-    assert validator.enabled is True
+    assert validator.enabled is False
+    assert validator.calls[-1] is False
+    await runtime.start()
+    assert validator.enabled is False
+
+
+@pytest.mark.asyncio
+async def test_runtime_start_pauses_validator_before_connection_attempt():
+    settings = make_settings()
+    validator = FakeValidator()
+    runtime = make_runtime(
+        settings,
+        FakeTokenStore(FakeToken()),
+        lambda: FakeBot(runtime, "hang"),  # type: ignore[arg-type]
+        validator,
+    )
+
+    await runtime.start()
+    assert validator.enabled is False
+    assert False in validator.calls
+    assert await runtime.wait_for_state(CONNECTED)
+    await runtime.stop()
+
+
+def test_main_lifespan_does_not_control_validator_directly():
+    from app.main import lifespan
+
+    tree = ast.parse(inspect.getsource(lifespan))
+    direct_enable_calls = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "set_enabled"
+    ]
+    assert direct_enable_calls == []
+
+
+@pytest.mark.asyncio
+async def test_shutdown_stops_validator_without_leaving_retry_task():
+    class RetryClient:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.first_call = asyncio.Event()
+
+        async def get(self, *args: Any, **kwargs: Any) -> Any:
+            self.calls += 1
+            self.first_call.set()
+            return httpx.Response(500)
+
+    settings = make_settings()
+    client = RetryClient()
+    validator = PeriodicValidator(
+        FakeTokenStore(FakeToken()),  # type: ignore[arg-type]
+        "123456",
+        "test-client-id",
+        client,  # type: ignore[arg-type]
+        interval_seconds=0.01,
+        retry_backoff_seconds=1.0,
+    )
+    stop_event = asyncio.Event()
+    validator_task = asyncio.create_task(validator.run(stop_event))
+    runtime = make_runtime(
+        settings,
+        FakeTokenStore(FakeToken()),
+        lambda: FakeBot(runtime, "hang"),  # type: ignore[arg-type]
+        validator,
+    )
+
+    await asyncio.wait_for(client.first_call.wait(), timeout=1.0)
+    await runtime.start()
+    assert await runtime.wait_for_state(CONNECTED)
+
+    await runtime.stop()
+    stop_event.set()
+    await asyncio.wait_for(validator_task, timeout=1.0)
+    calls_at_shutdown = client.calls
+    await asyncio.sleep(0.03)
+
+    assert validator_task.done()
+    assert validator.enabled is False
+    assert client.calls == calls_at_shutdown == 1
 
 
 @pytest.mark.asyncio

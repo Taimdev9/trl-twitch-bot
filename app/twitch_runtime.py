@@ -81,6 +81,7 @@ class TwitchRuntime:
         self._validator = validator
 
         self.state = DISABLED if not settings.twitch_enabled else NO_TOKEN
+        self._stopping = False
         self._current_attempt: Attempt | None = None
         self._bot: Any | None = None
         self._next_attempt_id = 0
@@ -103,16 +104,21 @@ class TwitchRuntime:
         return self._current_attempt
 
     async def start(self) -> None:
+        if self._stopping:
+            return
         if self._supervisor_task is not None and not self._supervisor_task.done():
             return
-        self._stop_event.clear()
+        if self._validator is not None:
+            self._validator.set_enabled(False)
         self._supervisor_task = asyncio.create_task(
             self._supervise(), name="twitch-runtime-supervisor"
         )
 
     async def stop(self) -> None:
+        self._stopping = True
         self._stop_event.set()
         self._reauth_event.set()
+        self._maybe_resume_validator()
         attempt = self._current_attempt
         if attempt is not None:
             attempt.error = STOPPED
@@ -349,9 +355,6 @@ class TwitchRuntime:
             attempt = Attempt(attempt_id=attempt_id, bot=bot)
             self._current_attempt = attempt
 
-            if self._validator is not None:
-                self._validator.set_enabled(False)
-
             task = asyncio.create_task(
                 self._execute_attempt(attempt, bot),
                 name=f"twitch-bot-attempt-{attempt_id}",
@@ -558,7 +561,12 @@ class TwitchRuntime:
             return
         attempt = self._current_attempt
         attempt_done = attempt is None or attempt.finalized
-        allowed = self.state in ALLOWED_VALIDATOR_STATES and attempt_done
+        allowed = (
+            not self._stopping
+            and not self._stop_event.is_set()
+            and self.state in ALLOWED_VALIDATOR_STATES
+            and attempt_done
+        )
         self._validator.set_enabled(allowed)
 
     def _set_state(self, state: str) -> None:

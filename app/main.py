@@ -103,14 +103,6 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     )
     app.state.twitch_runtime = runtime
 
-    if validator is not None and settings.twitch_enabled and token_store is not None:
-        try:
-            existing = await token_store.load_primary()
-        except Exception:  # noqa: BLE001
-            existing = None
-        if existing is not None:
-            validator.set_enabled(False)
-
     await runtime.start()
 
     validator_task: asyncio.Task[None] | None = None
@@ -126,8 +118,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         yield
     finally:
         stop_event.set()
-        if validator is not None:
-            validator.set_enabled(False)
+        await runtime.stop()
         if validator_task is not None:
             try:
                 await asyncio.wait_for(validator_task, timeout=5)
@@ -137,9 +128,6 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                     await validator_task
                 except asyncio.CancelledError:
                     pass
-        await runtime.stop()
-        if validator is not None:
-            validator.set_enabled(False)
         await http_client.aclose()
         await dispose_engine()
         logger.info("Application shutting down", extra={"event": "shutdown"})
