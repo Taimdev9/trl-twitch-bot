@@ -88,7 +88,6 @@ class TwitchRuntime:
         self._restart_count = 0
 
         self._task_lock = asyncio.Lock()
-        self._attempt_lock = asyncio.Lock()
         self._stop_event = asyncio.Event()
         self._reauth_event = asyncio.Event()
         self._supervisor_task: asyncio.Task[Any] | None = None
@@ -115,38 +114,47 @@ class TwitchRuntime:
         )
 
     async def stop(self) -> None:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self.settings.twitch_close_timeout_seconds
         self._stopping = True
         self._stop_event.set()
         self._reauth_event.set()
         self._maybe_resume_validator()
         attempt = self._current_attempt
-        if attempt is not None:
-            attempt.error = STOPPED
-            attempt.ready_event.set()
-            await self._request_close_and_wait(attempt, STOPPED)
-
         task = self._supervisor_task
-        if task is not None:
-            try:
-                await asyncio.wait_for(
-                    asyncio.shield(task),
-                    timeout=self.settings.twitch_close_timeout_seconds + 2.0,
-                )
-            except asyncio.TimeoutError:
+        try:
+            if attempt is not None:
+                attempt.error = STOPPED
+                attempt.ready_event.set()
+                await self._request_close_and_wait(attempt, STOPPED, deadline)
+
+            if task is not None:
+                if await self._wait_task_until(task, deadline):
+                    self._observe_task_result(task, "runtime supervisor")
+                else:
+                    task.cancel()
+
+            for orchestrator in tuple(self._orchestrators):
+                if orchestrator.done():
+                    self._observe_task_result(orchestrator, "close orchestrator")
+                elif not await self._wait_task_until(orchestrator, deadline):
+                    orchestrator.cancel()
+
+            if (
+                attempt is not None
+                and attempt.task is not None
+                and not attempt.task.done()
+            ):
+                attempt.task.cancel()
+        finally:
+            if task is not None and not task.done():
                 task.cancel()
-                try:
-                    await task
-                except asyncio.CancelledError:
-                    pass
-        if attempt is not None:
-            await self._finalize_attempt(attempt)
-        await self.request_close("stopped")
-        if self._orchestrators:
-            await asyncio.wait(
-                list(self._orchestrators),
-                timeout=self.settings.twitch_close_timeout_seconds + 2.0,
-            )
-        self._set_state(STOPPED)
+            if attempt is not None:
+                await self._finalize_attempt(attempt)
+            for background_task in tuple(self._orchestrators):
+                if not background_task.done():
+                    background_task.cancel()
+            self._set_state(STOPPED)
 
     async def wait_for_state(self, state: str, timeout: float = 2.0) -> bool:
         async def _poll() -> None:
@@ -200,7 +208,7 @@ class TwitchRuntime:
         attempt = self._current_attempt
         if attempt is None or (
             attempt_id is not None and attempt.attempt_id != attempt_id
-        ) or attempt.finalized:
+        ) or attempt.finalized or attempt.closing or self._stopping:
             return
         attempt.error = reason
         attempt.ready_event.set()
@@ -217,7 +225,7 @@ class TwitchRuntime:
         attempt = self._current_attempt
         if attempt is None or (
             attempt_id is not None and attempt.attempt_id != attempt_id
-        ) or attempt.finalized:
+        ) or attempt.finalized or attempt.closing or self._stopping:
             return
         state = _map_revocation_status(status)
         attempt.error = state
@@ -302,35 +310,42 @@ class TwitchRuntime:
                 timeout=self.settings.twitch_startup_timeout_seconds,
             )
         except asyncio.TimeoutError:
-            self._set_state(STARTUP_TIMEOUT)
+            self._set_attempt_state(attempt, STARTUP_TIMEOUT)
             await self._request_close_and_wait(attempt, STARTUP_TIMEOUT)
             self._restart_count += 1
             return
 
         if attempt.error is not None:
-            self._set_state(STOPPED if attempt.error == STOPPED else attempt.error)
+            self._set_attempt_state(
+                attempt, STOPPED if attempt.error == STOPPED else attempt.error
+            )
             await self._request_close_and_wait(attempt, attempt.error)
             if attempt.error in RETRYABLE_STATES:
                 self._restart_count += 1
             return
 
-        self._set_state(CONNECTED)
+        self._set_attempt_state(attempt, CONNECTED)
         try:
             if attempt.task is not None:
                 await attempt.task
         except asyncio.CancelledError:
-            pass
+            current_task = asyncio.current_task()
+            if current_task is not None and current_task.cancelling():
+                raise
 
         if attempt.error is not None:
-            self._set_state(attempt.error)
+            self._set_attempt_state(attempt, attempt.error)
             if attempt.error in RETRYABLE_STATES:
                 self._restart_count += 1
             await self._finalize_attempt(attempt)
         elif self._stop_event.is_set():
-            self._set_state(STOPPED)
+            self._set_attempt_state(attempt, STOPPED)
             await self._finalize_attempt(attempt)
-        elif self.state not in NON_RETRYABLE_STATES:
-            self._set_state(RECONNECTING)
+        elif (
+            self._is_current_attempt(attempt)
+            and self.state not in NON_RETRYABLE_STATES
+        ):
+            self._set_attempt_state(attempt, RECONNECTING)
             self._restart_count += 1
             await self._finalize_attempt(attempt)
         else:
@@ -341,7 +356,14 @@ class TwitchRuntime:
     # ------------------------------------------------------------------
     async def _create_attempt(self) -> Attempt | None:
         async with self._task_lock:
-            if self._current_attempt is not None and not self._current_attempt.finalized:
+            if (
+                self._stopping
+                or self._stop_event.is_set()
+                or (
+                    self._current_attempt is not None
+                    and not self._current_attempt.finalized
+                )
+            ):
                 logger.warning(
                     "Refusing to start a new attempt while the previous one is active",
                     extra={"event": "attempt_start_refused"},
@@ -438,8 +460,9 @@ class TwitchRuntime:
     async def _finalize_attempt(self, attempt: Attempt) -> None:
         try:
             async with self._task_lock:
-                attempt.finalized = True
-                attempt.finalize_event.set()
+                if not attempt.finalized:
+                    attempt.finalized = True
+                    attempt.finalize_event.set()
                 if self._current_attempt is attempt:
                     self._current_attempt = None
                 self._maybe_resume_validator()
@@ -477,52 +500,62 @@ class TwitchRuntime:
         return await self._request_close_attempt(attempt, reason)
 
     async def _request_close_attempt(
-        self, attempt: Attempt, reason: str
+        self, attempt: Attempt, reason: str, deadline: float | None = None
     ) -> asyncio.Task[Any] | None:
-        async with self._attempt_lock:
-            if self._current_attempt is not attempt or attempt.finalized:
-                return None
-            if attempt.closing:
-                return None
-            attempt.closing = True
-            attempt.close_reason = reason
+        if (
+            self._current_attempt is not attempt
+            or attempt.finalized
+            or attempt.closing
+        ):
+            return None
+        attempt.closing = True
+        attempt.close_reason = reason
+        if deadline is None:
+            deadline = (
+                asyncio.get_running_loop().time()
+                + self.settings.twitch_close_timeout_seconds
+            )
 
         orchestrator = asyncio.create_task(
-            self._do_close(attempt), name=f"twitch-close-{attempt.attempt_id}"
+            self._do_close(attempt, deadline),
+            name=f"twitch-close-{attempt.attempt_id}",
         )
-        self._orchestrators.add(orchestrator)
-        orchestrator.add_done_callback(self._orchestrators.discard)
+        self._track_task(orchestrator)
         return orchestrator
 
-    async def _do_close(self, attempt: Attempt) -> None:
+    async def _do_close(self, attempt: Attempt, deadline: float) -> None:
         bot = attempt.bot
         if bot is not None:
+            close_task = asyncio.create_task(
+                bot.close(), name=f"twitch-bot-close-{attempt.attempt_id}"
+            )
+            self._track_task(close_task)
             try:
-                await asyncio.wait_for(
-                    bot.close(),
-                    timeout=self.settings.twitch_close_timeout_seconds,
+                finished = await self._wait_task_until(
+                    close_task,
+                    min(
+                        deadline,
+                        asyncio.get_running_loop().time()
+                        + self.settings.twitch_close_timeout_seconds,
+                    ),
                 )
-            except asyncio.TimeoutError:
+            except asyncio.CancelledError:
+                close_task.cancel()
+                raise
+            if not finished:
+                close_task.cancel()
                 logger.warning(
                     "Bot close timed out",
                     extra={"event": "bot_close_timeout", "attempt_id": attempt.attempt_id},
                 )
-            except Exception:  # noqa: BLE001
-                logger.exception(
-                    "Bot close raised an error",
-                    extra={"event": "bot_close_error", "attempt_id": attempt.attempt_id},
-                )
+            else:
+                self._observe_task_result(close_task, "bot close")
 
         task = attempt.task
         if task is not None and not task.done():
             task.cancel()
-            try:
-                await asyncio.wait_for(
-                    asyncio.shield(task),
-                    timeout=self.settings.twitch_close_timeout_seconds,
-                )
-            except (asyncio.TimeoutError, asyncio.CancelledError):
-                pass
+            if await self._wait_task_until(task, deadline):
+                self._observe_task_result(task, "bot attempt")
 
     def _schedule_close(self, reason: str, attempt_id: int) -> None:
         try:
@@ -531,27 +564,60 @@ class TwitchRuntime:
             return
         loop.create_task(self.request_close(reason, attempt_id))
 
-    async def _request_close_and_wait(self, attempt: Attempt, reason: str) -> None:
-        orchestrator = await self._request_close_attempt(attempt, reason)
+    async def _request_close_and_wait(
+        self,
+        attempt: Attempt,
+        reason: str,
+        deadline: float | None = None,
+    ) -> None:
+        if deadline is None:
+            deadline = (
+                asyncio.get_running_loop().time()
+                + self.settings.twitch_close_timeout_seconds
+            )
+        orchestrator = await self._request_close_attempt(attempt, reason, deadline)
         if orchestrator is not None:
-            try:
-                await asyncio.wait_for(
-                    asyncio.shield(orchestrator),
-                    timeout=self.settings.twitch_close_timeout_seconds + 2.0,
-                )
-            except asyncio.TimeoutError:
-                pass
+            if not await self._wait_task_until(orchestrator, deadline):
+                orchestrator.cancel()
         if attempt.task is not None:
             if not attempt.task.done():
                 attempt.task.cancel()
-            try:
-                await attempt.task
-            except asyncio.CancelledError:
-                current_task = asyncio.current_task()
-                if current_task is not None and current_task.cancelling():
-                    raise
-        if attempt.task is None or attempt.task.done():
-            await self._finalize_attempt(attempt)
+            if await self._wait_task_until(attempt.task, deadline):
+                self._observe_task_result(attempt.task, "bot attempt")
+        await self._finalize_attempt(attempt)
+
+    async def _wait_task_until(
+        self, task: asyncio.Task[Any], deadline: float
+    ) -> bool:
+        if task.done():
+            return True
+        timeout = max(deadline - asyncio.get_running_loop().time(), 0.0)
+        if timeout <= 0:
+            return False
+        done, _ = await asyncio.wait({task}, timeout=timeout)
+        return task in done
+
+    def _track_task(self, task: asyncio.Task[Any]) -> None:
+        self._orchestrators.add(task)
+        task.add_done_callback(self._on_tracked_task_done)
+
+    def _on_tracked_task_done(self, task: asyncio.Task[Any]) -> None:
+        self._orchestrators.discard(task)
+        self._observe_task_result(task, "background close")
+
+    @staticmethod
+    def _observe_task_result(task: asyncio.Task[Any], task_name: str) -> None:
+        if task.cancelled():
+            return
+        try:
+            task.result()
+        except asyncio.CancelledError:
+            return
+        except Exception:
+            logger.exception(
+                "Background shutdown task failed",
+                extra={"event": "shutdown_task_failed", "task_name": task_name},
+            )
 
     # ------------------------------------------------------------------
     # Validator ownership
@@ -570,6 +636,8 @@ class TwitchRuntime:
         self._validator.set_enabled(allowed)
 
     def _set_state(self, state: str) -> None:
+        if self._stopping and state != STOPPED:
+            return
         if state != self.state:
             logger.info(
                 "Twitch runtime state changed",
@@ -577,6 +645,13 @@ class TwitchRuntime:
             )
         self.state = state
         self._maybe_resume_validator()
+
+    def _is_current_attempt(self, attempt: Attempt) -> bool:
+        return self._current_attempt is attempt and not attempt.finalized
+
+    def _set_attempt_state(self, attempt: Attempt, state: str) -> None:
+        if self._is_current_attempt(attempt):
+            self._set_state(state)
 
     # ------------------------------------------------------------------
     # Helpers

@@ -11,7 +11,7 @@ Bot and control service for the **trlteam** Twitch channel.
 ## Requirements
 
 - Python **3.12**
-- TwitchIO **3.3.3** (pinned by `twitchio>=3.3,<3.4`)
+- TwitchIO **3.3.3** (pinned by `twitchio==3.3.3`)
 - `pip` and a virtual environment
 
 ## Installation and configuration
@@ -50,6 +50,13 @@ arrived: TwitchIO `event_ready`, an EventSub WebSocket welcome, and a confirmed
 timeouts, attempt-scoped close/finalization, retry backoff, terminal states,
 and validator pausing/resuming. `/health` includes `twitch_status` and
 `twitch_connected`.
+
+Shutdown uses one shared `TWITCH_CLOSE_TIMEOUT_SECONDS` deadline for closing
+the bot, stopping the connection attempt and supervisor, and finalizing the
+attempt. If a task does not respond before the deadline, it is cancelled
+without delaying shutdown beyond that budget; the finalized attempt is
+detached so late callbacks cannot affect a later attempt. The validator stays
+disabled once shutdown begins.
 
 The chat subscription is read-only. Incoming messages are logged as
 non-sensitive metadata; their text is not logged. No bot replies, commands,
