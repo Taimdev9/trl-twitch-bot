@@ -1,7 +1,7 @@
 """Hourly OAuth token validation via the Twitch API directly (HTTPX).
 
-No TwitchIO client lifecycle is used in Phase 2. This module never performs
-a manual refresh; TwitchIO token management is deferred to Phase 3.
+Phase 3 adds runtime-controlled enable/disable. The runtime is the sole owner
+of when this validator may run; the validator has no autonomous resume logic.
 """
 
 from __future__ import annotations
@@ -43,16 +43,15 @@ def _parse_retry_after(value: str | None) -> float | None:
 
 
 class PeriodicValidator:
-    """Validate the stored OAuth token at startup and every hour.
+    """Validate the stored OAuth token.
 
     Policy:
     - HTTP 401 -> immediately ``reauth_required`` (no retry).
     - Network errors and HTTP 5xx -> up to ``max_attempts`` retries.
     - HTTP 429 -> honour ``Retry-After`` when present, then retry.
     - Never performs a manual token refresh.
-    - ``validate_once`` is serialised via an ``asyncio.Lock`` so concurrent
-      triggers (startup task + hourly task + tests) do not interleave
-      state transitions.
+    - ``validate_once`` is serialised via an ``asyncio.Lock``.
+    - The runtime controls whether the validator may run via ``set_enabled``.
     """
 
     def __init__(
@@ -77,7 +76,20 @@ class PeriodicValidator:
         self._max_retry_after_seconds = max_retry_after_seconds
         self._sleep = sleep or asyncio.sleep
         self._lock = asyncio.Lock()
+        self._enabled_event = asyncio.Event()
+        self._enabled_event.set()
         self.status = STATUS_NOT_CONFIGURED
+
+    def set_enabled(self, enabled: bool) -> None:
+        """Allow or prevent validation. Called only by the TwitchRuntime."""
+        if enabled:
+            self._enabled_event.set()
+        else:
+            self._enabled_event.clear()
+
+    @property
+    def enabled(self) -> bool:
+        return self._enabled_event.is_set()
 
     def _set_status(self, status: str) -> str:
         if status != self.status:
@@ -90,6 +102,9 @@ class PeriodicValidator:
 
     async def validate_once(self) -> str:
         async with self._lock:
+            if not self._enabled_event.is_set():
+                return self.status
+
             token = await self._token_store.load_primary()
             if token is None:
                 return self._set_status(STATUS_NOT_CONFIGURED)
@@ -174,9 +189,29 @@ class PeriodicValidator:
                 return self._set_status(STATUS_REAUTH_REQUIRED)
 
     async def run(self, stop_event: asyncio.Event) -> None:
-        await self.validate_once()
         while not stop_event.is_set():
+            if not self._enabled_event.is_set():
+                stop_wait = asyncio.create_task(stop_event.wait())
+                enabled_wait = asyncio.create_task(self._enabled_event.wait())
+                _, pending = await asyncio.wait(
+                    {stop_wait, enabled_wait},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                for task in pending:
+                    task.cancel()
+                continue
+
+            await self.validate_once()
+            if stop_event.is_set():
+                break
+
+            stop_wait = asyncio.create_task(stop_event.wait())
             try:
-                await asyncio.wait_for(stop_event.wait(), timeout=self._interval_seconds)
+                await asyncio.wait_for(
+                    asyncio.shield(stop_wait), timeout=self._interval_seconds
+                )
             except asyncio.TimeoutError:
-                await self.validate_once()
+                pass
+            finally:
+                if not stop_wait.done():
+                    stop_wait.cancel()
