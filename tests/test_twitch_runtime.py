@@ -160,6 +160,7 @@ async def assert_no_runtime_tasks() -> None:
         "twitch-close-",
         "twitch-bot-close-",
         "twitch-schedule-close-",
+        "twitch-finalize-",
     )
     for _ in range(3):
         await asyncio.sleep(0)
@@ -996,7 +997,7 @@ async def test_schedule_close_wrapper_is_tracked():
 @pytest.mark.asyncio
 async def test_finalize_respects_deadline_when_lock_is_held():
     runtime = make_runtime(
-        make_settings(twitch_close_timeout_seconds=0.2),
+        make_settings(twitch_close_timeout_seconds=0.5),
         FakeTokenStore(FakeToken()),
         lambda: FakeBot(runtime, "hang"),  # type: ignore[arg-type]
     )
